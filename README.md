@@ -6,9 +6,11 @@ English | [日本語](README_JP.md)
 
 A notebook that runs ComfyUI on a Google Colaboratory GPU, for use from your browser or from the **Remote Connection** of Comfy Desktop.
 
-- Uses the models you put on Google Drive, and downloads models from Hugging Face and Civitai to Drive.
+- Lists the models you put on Google Drive and fetches each to the runtime when it is used. Models can also be downloaded from Hugging Face and Civitai URLs.
 - Saves the ComfyUI environment, custom nodes and settings to Google Drive and restores them on the next runtime.
 - Offers three ways to connect: a private URL, a public URL with a pairing code, or a URL on your own domain.
+
+### [⇒CLI Version (Recommended)](https://github.com/NeviumX/ComfyUI-instance-colab-cli)
 
 ## Requirements
 
@@ -20,7 +22,7 @@ A notebook that runs ComfyUI on a Google Colaboratory GPU, for use from your bro
 
 1. Click **Open in Colab** above (it opens the English notebook; the button in the [Japanese README](README_JP.md) opens the Japanese one). You can also download [ComfyUI_instance_on_Colab_EN.ipynb](ComfyUI_instance_on_Colab_EN.ipynb) or [ComfyUI_instance_on_Colab_JP.ipynb](ComfyUI_instance_on_Colab_JP.ipynb) and upload it to [Google Colab](https://colab.research.google.com/). The two are the same except for the language of the text and messages.
 2. Choose a GPU runtime and run cells 1 to 3 (settings, unpacking the code, setup). Allow access to Drive in the Google dialog that appears. Each cell is operated through its fields and checkboxes; an action with a checkbox only happens when you run the cell with the box checked.
-3. Put your models into the folder for their type under `ComfyUI-Colab/models/` on Drive and run cell 5, or paste a Hugging Face or Civitai URL into cell 4. Check `RUNTIME_ONLY` there to use a model on this runtime only, without saving it to Drive.
+3. Put your models into the folder for their type under `ComfyUI-Colab/models/` on Drive and run cell 5, or paste a Hugging Face or Civitai URL into cell 4. Once ComfyUI runs, the **Models** button on its page downloads models too (see "Models" below).
 4. Run one of cells 6-1 to 6-3 to start ComfyUI, and open the URL it shows (see "Ways to connect" below). That cell keeps running and waits while you use ComfyUI (see "Idle disconnection" below).
 5. When you finish, make sure your outputs are on your PC, run cell 10, and wait for it to finish before you delete the runtime.
 
@@ -35,7 +37,20 @@ A notebook that runs ComfyUI on a Google Colaboratory GPU, for use from your bro
 - To switch to another way, stop with cell 10 first (`FLUSH_AND_UNMOUNT` off).
 - **6-2:** a pairing code works once, for 10 minutes. To add another device, run 6-2 with `NEW_PAIRING_CODE` checked. Stopping ends the URL and every connected device.
 - **Comfy Desktop:** enter the URL in Remote Connection, and turn on **Auto-download outputs** to save generated files to your PC.
-- **Stop button:** **Stop** at the top of the ComfyUI page saves the environment and disconnects. You can choose to delete the runtime as well; that loses any output you have not downloaded to your PC.
+- **Stop button:** **Stop** at the top of the ComfyUI page saves the environment and disconnects. You can choose to delete the runtime as well; that loses any output you have not downloaded to your PC. The same dialog downloads the outputs as a ZIP.
+
+## Models
+
+- Models on Google Drive and models recorded in the ledger are listed in ComfyUI. Each is fetched to the runtime when a node uses it, and the bottom right of the page shows how that goes. If it cannot be fetched, it is read from Google Drive directly.
+- `MODEL_SOURCE` in cell 1 chooses where from: `drive` tries Google Drive first, `url` the URL in the ledger first. With `USE_DRIVE_API` on, large models on Google Drive are fetched in parallel through the Drive API.
+- To copy all models on Google Drive to Colab during setup instead, set `MODEL_ACCESS` to `copy` in cell 1. It needs free space for all models.
+- A model downloaded with cell 4 or the **Models** button is saved in one of three ways:
+  - `drive`: on the runtime and on Google Drive, recorded in the ledger.
+  - `ledger`: on the runtime, with its URL recorded in the ledger. It uses no Google Drive space, and later runtimes fetch it from its URL when it is used.
+  - `runtime`: on this runtime only.
+- The ledger is `ComfyUI-Colab/model-sources.json` on Google Drive.
+- For models that need authentication, register `HF_TOKEN` or `CIVITAI_TOKEN` in Colab Secrets and turn on `USE_DOWNLOAD_TOKENS` in cell 1.
+- Models added on the runtime, by ComfyUI-Manager for example, are copied to Google Drive automatically.
 
 ### Setting up the custom domain URL (6-3)
 
@@ -67,15 +82,14 @@ You need a Cloudflare account, a domain managed by Cloudflare DNS, and Cloudflar
 ### Updating ComfyUI
 
 - A restored environment keeps the ComfyUI version it was saved with.
-- To update ComfyUI while keeping your custom nodes, settings and workflows, run cell 0 with its box checked (it selects the latest release) or enter the version as `COMFY_REF` in cell 1, then run 1 → 2 → 3 → 11 → one of 6-1 to 6-3. If ComfyUI is running, stop it with cell 10 first (`FLUSH_AND_UNMOUNT` off).
+- To update ComfyUI while keeping your custom nodes, settings and workflows, set `COMFY_REF` in cell 1 to `latest` (the newest release) or the version you want, then run 1 → 2 → 3 → 11 → one of 6-1 to 6-3. Cell 0 shows the newest release. If ComfyUI is running, stop it with cell 10 first (`FLUSH_AND_UNMOUNT` off).
 - If the update fails, ComfyUI is put back to its previous version and nothing on Drive changes.
-- This notebook was tested with the default `COMFY_REF`.
 
 ### Faster generation
 
 - **SageAttention (on by default):** [SageAttention](https://github.com/thu-ml/SageAttention) makes attention faster. The gain shows mostly with video models. Setup tries it on the GPU of the runtime and starts ComfyUI with the standard attention if it cannot be used. The output of cell 3 says which of the two it is.
-- **fp16 accumulation (off by default):** turn on `USE_FP16_ACCUMULATION` in cell 1 to start ComfyUI with `--fast fp16_accumulation`. ComfyUI calls it an experimental feature that may lower quality.
-- Both take effect during setup in cell 3. If your results come out wrong, turn off `USE_SAGE_ATTENTION` or `USE_FP16_ACCUMULATION` in cell 1 and run again on a new runtime.
+- **Extra options:** ComfyUI starts with the options you put in `COMFY_EXTRA_ARGS` in cell 1. For example, `--fast fp16_accumulation` makes fp16 matrix multiplication faster; ComfyUI calls it an experimental feature that may lower quality.
+- Both take effect during setup in cell 3. If your results come out wrong, turn off `USE_SAGE_ATTENTION` or clear `COMFY_EXTRA_ARGS` in cell 1 and run again on a new runtime.
 
 ### Idle disconnection
 

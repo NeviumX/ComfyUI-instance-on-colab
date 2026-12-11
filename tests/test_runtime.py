@@ -18,6 +18,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import runtime
 
 
+@pytest.fixture(autouse=True)
+def shared_folder(tmp_path, monkeypatch):
+    """Never the real /content/.comfy-shared: the ledger's copy for ComfyUI and the helper's socket go there."""
+    # Beside the test's folder, which some tests expect to hold only what they made.
+    monkeypatch.setattr(runtime.paths, "SHARED", tmp_path.with_name(tmp_path.name + "-shared"))
+    runtime.paths.SHARED.mkdir(exist_ok=True)
+    return runtime.paths.SHARED
+
+
 @pytest.mark.parametrize("value", ["../secret", "/root/key", "models/../secret", "C:\\key", "a\\b", "./a", "a\x00b"])
 def test_reject_escaping_paths(value):
     with pytest.raises(ValueError):
@@ -96,7 +105,7 @@ def test_notebook_is_valid_self_contained_and_compilable(language):
     assert "GDRIVE_OAUTH" not in source
     assert "MODEL_URL" in source and "runtime.fetch_model(" in source
     # Optional and destructive steps are checkboxes that start unchecked, shown as a form.
-    for switch in ("USE_LATEST_COMFYUI", "DOWNLOAD_NOW", "REFRESH_MODELS", "SAVE_NOW", "DOWNLOAD_OUTPUT_ZIP",
+    for switch in ("USE_DOWNLOAD_TOKENS", "DOWNLOAD_NOW", "REFRESH_MODELS", "SAVE_NOW", "DOWNLOAD_OUTPUT_ZIP",
                    "STOP_NOW", "UPDATE_COMFYUI_NOW"):
         assert switch + ' = False #@param {type:"boolean"}' in source
     assert all(c.metadata.get("cellView") == "form" for c in nb.cells if c.cell_type == "code")
@@ -541,97 +550,107 @@ def test_manual_models_refresh_and_manager_downloads_preserve_drive(storage):
     assert not manual.exists()  # A removed Drive model is not resurrected by the cache.
 
 
-def test_model_url_builders():
-    assert runtime.downloads.model_download_url("Hugging Face", hf_repo="author/model", hf_file="split/model.safetensors", hf_revision="refs/pr/2") == "https://huggingface.co/author/model/resolve/refs%2Fpr%2F2/split/model.safetensors"
-    assert runtime.downloads.model_download_url("Civitai", civitai_version="123456") == "https://civitai.com/api/download/models/123456"
-    for value in ("0", "-1", "123?token=secret"):
-        with pytest.raises(ValueError):
-            runtime.downloads.model_download_url("Civitai", civitai_version=value)
-    with pytest.raises(ValueError):
-        runtime.downloads.model_download_url("Hugging Face", hf_repo="author/model", hf_file="../key")
-
-
 def fake_requests(monkeypatch, responses):
-    from types import SimpleNamespace
-    class RequestError(Exception):
-        pass
-    class Response:
-        def __init__(self, status=200, headers=None, data=b"model"):
-            self.status_code, self.headers, self.data = status, headers or {}, data
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            pass
-        def iter_content(self, *args):
-            yield self.data
-    class Session:
+    """Downloads answered from responses, in order: {status, headers, data}, or an exception to raise."""
+    import io
+    from email.message import Message
+    from urllib.error import HTTPError, URLError
+
+    class Response(io.BytesIO):
+        def __init__(self, headers, data):
+            super().__init__(data)
+            self.headers = headers
+
+    class Opener:
         def __init__(self):
-            self.trust_env = True
             self.calls = []
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            pass
-        def get(self, url, **kwargs):
-            self.calls.append((url, kwargs))
+
+        def open(self, request, timeout=None):
+            self.calls.append((request.full_url, {k.title(): v for k, v in request.header_items()}))
             response = responses.pop(0)
             if isinstance(response, Exception):
                 raise response
-            return Response(**response)
-    session = Session()
-    monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(Session=lambda: session, RequestException=RequestError))
+            headers = Message()
+            for name, value in (response.get("headers") or {}).items():
+                headers[name] = value
+            if response.get("status", 200) != 200:
+                raise HTTPError(request.full_url, response["status"], "", headers, io.BytesIO())
+            return Response(headers, response.get("data", b"model"))
+
+    opener = Opener()
+    monkeypatch.setattr(runtime.fetching, "OPENER", opener)
     import socket
     monkeypatch.setattr(socket, "getaddrinfo", lambda host, *args, **kwargs: [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.7" if host == "internal.example" else "93.184.216.34", 443))])
-    return session, RequestError
+    return opener, URLError
 
 
 def test_model_download_redirect_strips_token_and_saves_to_drive(storage, monkeypatch):
-    session, _ = fake_requests(monkeypatch, [
-        {"status": 302, "headers": {"Location": "https://cdn.example/model?signature=secret"}},
+    commit = "a" * 40
+    opener, _ = fake_requests(monkeypatch, [
+        {"status": 302, "headers": {"Location": "https://cdn.example/model?signature=secret", "X-Repo-Commit": commit}},
         {"headers": {"Content-Type": "application/octet-stream"}, "data": b"downloaded model"}])
     import hashlib
     digest = hashlib.sha256(b"downloaded model").hexdigest()
-    runtime.downloads.download_model(storage, "https://huggingface.co/author/repo/resolve/main/model.safetensors",
-                           "diffusion_models/file.safetensors", digest, "HF_SECRET")
-    assert session.calls[0][1]["headers"]["Authorization"] == "Bearer HF_SECRET"
-    assert "Authorization" not in session.calls[1][1]["headers"]
-    assert not session.trust_env
+    key, message = runtime.downloads.download(storage, "https://huggingface.co/author/repo/blob/main/model.safetensors",
+                                              "diffusion_models", "file.safetensors", "drive", {"HF_TOKEN": "HF_SECRET"})
+    assert key == "diffusion_models/file.safetensors" and digest in message
+    assert opener.calls[0][1]["Authorization"] == "Bearer HF_SECRET"
+    assert "Authorization" not in opener.calls[1][1]
     assert (runtime.drive.drive_root(storage) / "models/diffusion_models/file.safetensors").read_bytes() == b"downloaded model"
     assert (runtime.paths.BASE / "models/diffusion_models/file.safetensors").read_bytes() == b"downloaded model"
+    # The ledger keeps the file at the commit it was downloaded at, and the page without any query.
+    entry = runtime.ledger.read_ledger(runtime.drive.drive_root(storage) / "model-sources.json")[key]
+    assert runtime.ledger.read_ledger(runtime.paths.SHARED / "model-sources.json")[key] == entry
+    assert entry["url"] == f"https://huggingface.co/author/repo/resolve/{commit}/model.safetensors"
+    assert entry["page"] == "https://huggingface.co/author/repo/blob/main/model.safetensors"
+    assert entry["sha256"] == digest and entry["size"] == len(b"downloaded model")
 
 
-def test_model_download_wrong_hash_cleans_partial_and_preserves_existing(storage, monkeypatch):
-    fake_requests(monkeypatch, [{"data": b"wrong content"}])
-    with pytest.raises(RuntimeError, match="SHA256"):
-        runtime.downloads.download_model(storage, "https://civitai.com/api/download/models/1",
-                               "loras/file.safetensors", "0" * 64)
+def test_model_download_never_overwrites_and_leaves_no_partial_file(storage, monkeypatch):
     models = runtime.drive.drive_root(storage) / "models"
-    assert not list(models.rglob("*.part"))
-    assert not (models / "loras/file.safetensors").exists()
+    (models / "loras").mkdir()
     (models / "loras/file.safetensors").write_bytes(b"existing model")
+    opener, _ = fake_requests(monkeypatch, [{"data": b"new"}])
     with pytest.raises(FileExistsError):
-        runtime.downloads.download_model(storage, "https://civitai.com/api/download/models/1", "loras/file.safetensors")
+        runtime.downloads.download(storage, "https://civitai.com/api/download/models/1", "loras", "file.safetensors", "drive")
+    assert not opener.calls  # Refused before anything is downloaded.
     assert (models / "loras/file.safetensors").read_bytes() == b"existing model"
+    fake_requests(monkeypatch, [{"data": b""}])
+    with pytest.raises(RuntimeError):
+        runtime.downloads.download(storage, "https://civitai.com/api/download/models/1", "loras", "empty.safetensors", "ledger")
+    assert not [p for p in (runtime.paths.BASE / "models").rglob("*") if p.is_file()]
 
 
 def test_model_download_failure_hides_signed_url(storage, monkeypatch):
     responses = []
-    session, error = fake_requests(monkeypatch, responses)
+    opener, error = fake_requests(monkeypatch, responses)
     responses.append(error("https://cdn.example/?signature=SECRET"))
     with pytest.raises(RuntimeError) as exc:
-        runtime.downloads.download_model(storage, "https://civitai.com/api/download/models/1", "loras/file.safetensors")
+        runtime.downloads.download(storage, "https://civitai.com/api/download/models/1", "loras", "file.safetensors", "drive")
     assert "SECRET" not in str(exc.value) and exc.value.__suppress_context__
+
+
+def test_model_download_asks_for_a_token_only_when_none_was_given(storage, monkeypatch):
+    fake_requests(monkeypatch, [{"status": 401}])
+    with pytest.raises(RuntimeError, match="CIVITAI_TOKEN"):
+        runtime.downloads.download(storage, "https://civitai.com/api/download/models/1", "loras", "file.safetensors", "drive")
+    fake_requests(monkeypatch, [{"status": 401}])
+    with pytest.raises(RuntimeError) as exc:
+        runtime.downloads.download(storage, "https://civitai.com/api/download/models/1", "loras", "file.safetensors", "drive",
+                                   {"CIVITAI_TOKEN": "given"})
+    assert "CIVITAI_TOKEN" not in str(exc.value) and "given" not in str(exc.value)
 
 
 @pytest.mark.parametrize("url", ["http://cdn.example/model", "https://127.0.0.1/model", "https://169.254.169.254/key",
                                  "https://u:secret@cdn.example/model", "https://internal.example/model"])
 def test_reject_unsafe_redirects(storage, monkeypatch, url):
-    session, _ = fake_requests(monkeypatch, [{"status": 302, "headers": {"Location": url}}])
+    opener, _ = fake_requests(monkeypatch, [{"status": 302, "headers": {"Location": url}}])
     with pytest.raises(ValueError):
-        runtime.downloads.download_model(storage, "https://civitai.com/api/download/models/1", "loras/file.safetensors", token_secret="secret")
-    assert len(session.calls) == 1
-    assert not list((runtime.drive.drive_root(storage) / "models").rglob("*.part"))
+        runtime.downloads.download(storage, "https://civitai.com/api/download/models/1", "loras", "file.safetensors", "drive",
+                                   {"CIVITAI_TOKEN": "secret"})
+    assert len(opener.calls) == 1
+    assert not [p for p in (runtime.paths.BASE / "models").rglob("*") if p.is_file()]
 
 
 def test_root_application_process_preserves_gpu_settings_without_credentials(monkeypatch):
@@ -658,8 +677,15 @@ def test_root_application_process_preserves_gpu_settings_without_credentials(mon
 
 def test_backend_listens_on_loopback_only():
     command = runtime.service.backend_command({})
-    assert command[:2] == [str(runtime.paths.BASE / ".venv/bin/python"), str(runtime.paths.BASE / "environment/ComfyUI/main.py")]
+    # ComfyUI starts through the launcher that adds the ledger and model fetching, and runs main.py itself.
+    assert command[:2] == [str(runtime.paths.BASE / ".venv/bin/python"), str(ROOT / "runtime/model_hooks.py")]
     assert command[command.index("--listen") + 1] == "127.0.0.1"
+    environment = runtime.service.backend_environment({"model_access": "fetch"})
+    assert environment["COMFY_COLAB_MAIN"] == str(runtime.paths.BASE / "environment/ComfyUI/main.py")
+    assert environment["COMFY_COLAB_DRIVE_MODELS"] == str(runtime.paths.DRIVE_MODELS)
+    assert environment["COMFY_COLAB_LEDGER"] == str(runtime.paths.SHARED / "model-sources.json")
+    assert runtime.service.backend_environment({"model_access": "copy"})["COMFY_COLAB_DRIVE_MODELS"] == ""
+    assert "HF_TOKEN" not in environment
 
 
 def test_comfyui_is_told_to_use_sage_attention_only_where_setup_enabled_it():
@@ -698,20 +724,33 @@ def test_sage_attention_is_installed_when_absent_and_tried_before_it_is_enabled(
     compile(runtime.dependencies.SAGE_ATTENTION_PROBE, "probe", "exec")
 
 
-def test_comfyui_gets_the_one_fast_option_only_where_setup_was_asked_for_it():
-    assert runtime.service.backend_command({"fp16_accumulation": True})[-2:] == ["--fast", "fp16_accumulation"]
-    assert "--fast" not in runtime.service.backend_command({"fp16_accumulation": False})
+def test_comfyui_gets_the_extra_arguments_last_and_never_those_the_notebook_sets():
+    extra = runtime.installation.checked_extra_arguments("--fast fp16_accumulation --preview-method 'auto'")
+    assert extra == ["--fast", "fp16_accumulation", "--preview-method", "auto"]
+    # --fast takes every word after it that is not an option, so nothing may follow the extra arguments.
+    assert runtime.service.backend_command({"sage_attention": True, "extra_args": extra})[-5:] == [
+        "--use-sage-attention", *extra]
     assert "--fast" not in runtime.service.backend_command({"checkpoint_seconds": 120})
-    # With both: --fast takes every word after it that is not an option, so nothing may follow its value.
-    assert runtime.service.backend_command({"sage_attention": True, "fp16_accumulation": True})[-3:] == [
-        "--use-sage-attention", "--fast", "fp16_accumulation"]
+    # Given twice, SageAttention is asked for once.
+    assert runtime.service.backend_command({"sage_attention": True, "extra_args": ["--use-sage-attention"]}).count(
+        "--use-sage-attention") == 1
+    for reserved in ("--listen 0.0.0.0", "--port=9000", "--output-directory /tmp", "--extra-model-paths-config x.yaml"):
+        with pytest.raises(ValueError):
+            runtime.installation.checked_extra_arguments(reserved)
+    with pytest.raises(ValueError):
+        runtime.installation.checked_extra_arguments("--fast 'unclosed")
 
 
-def test_notebook_uses_sage_attention_unless_it_is_turned_off_and_fp16_accumulation_when_turned_on():
+def test_notebook_settings_match_the_cli_and_reach_setup():
     settings, setup = notebook_cell("DRIVE_FOLDER_NAME"), notebook_cell("runtime.setup(")
-    assert 'USE_SAGE_ATTENTION = True #@param {type:"boolean"}' in settings
-    assert 'USE_FP16_ACCUMULATION = False #@param {type:"boolean"}' in settings
-    assert "sage_attention=USE_SAGE_ATTENTION, fp16_accumulation=USE_FP16_ACCUMULATION" in setup
+    for line in ('COMFY_REF = "latest" #@param {type:"string"}', 'MODEL_ACCESS = "fetch" #@param ["fetch", "copy"]',
+                 'MODEL_SOURCE = "drive" #@param ["drive", "url"]', 'USE_DRIVE_API = True #@param {type:"boolean"}',
+                 'USE_SAGE_ATTENTION = True #@param {type:"boolean"}', 'COMFY_EXTRA_ARGS = "" #@param {type:"string"}',
+                 'USE_DOWNLOAD_TOKENS = False #@param {type:"boolean"}'):
+        assert line in settings
+    assert "FP16" not in settings
+    assert ("model_access=MODEL_ACCESS, model_source=MODEL_SOURCE" in setup
+            and "drive_api=USE_DRIVE_API, sage_attention=USE_SAGE_ATTENTION, extra_args=COMFY_EXTRA_ARGS" in setup)
 
 
 def as_colab_root(monkeypatch):
@@ -940,7 +979,8 @@ def test_environment_installs_go_through_uv_with_pip_compatible_index_lookup(mon
      "https://civitai.com/api/download/models/67890", ""),
 ])
 def test_model_links_pasted_from_a_browser(pasted, download, name):
-    assert runtime.downloads.parse_model_url(pasted) == (download, name)
+    token = "CIVITAI_TOKEN" if "civitai" in download else "HF_TOKEN"
+    assert runtime.downloads.parse_model_url(pasted) == (download, name, token)
 
 
 @pytest.mark.parametrize("pasted", [
@@ -1078,7 +1118,7 @@ def test_notebook_offers_cell_6_4_right_after_the_ways_to_start(language):
         assert notebook_cell(title, language).rstrip().endswith("runtime.keep_running()")
 
 
-def test_update_check_offers_the_newest_release_and_setting_it_is_a_choice(monkeypatch, capsys):
+def test_update_check_shows_the_newest_release_and_latest_is_resolved_the_same_way(monkeypatch, capsys):
     import build_notebook
     import subprocess
     from types import SimpleNamespace
@@ -1086,28 +1126,28 @@ def test_update_check_offers_the_newest_release_and_setting_it_is_a_choice(monke
         ["latest", "v0.9.2", "v0.39.2", "v0.39.10", "v0.40.0-rc1", "v0.4.0", "v0.39.9"]))
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda args, **kw: calls.append(args) or SimpleNamespace(returncode=0, stdout=listing))
-    check, settings = notebook_cell("USE_LATEST_COMFYUI"), notebook_cell("DRIVE_FOLDER_NAME")
+    check, settings = notebook_cell("ls-remote"), notebook_cell("DRIVE_FOLDER_NAME")
     assert check.startswith("#@title 0. ") and settings.startswith("#@title 1. ")
     cells = [cell["source"] for cell in build_notebook.build("JP")["cells"]]
     assert cells.index(check) + 1 == cells.index(settings)  # Above the settings, and before the runtime exists.
-    assert "runtime." not in check
+    assert "runtime." not in check and "COMFY_REF" not in check.split("\n", 2)[2]
     names = {}
     exec(check, names)
-    exec(settings, names)
     assert calls[0][:2] == ["git", "ls-remote"] and "https://github.com/Comfy-Org/ComfyUI.git" in calls[0]
     # Numbers are compared as numbers; names that are not plain releases are ignored.
-    assert names["LATEST_COMFY_REF"] == "v0.39.10" and names["COMFY_REF"] == "v0.39.0"
-    exec(check.replace("USE_LATEST_COMFYUI = False", "USE_LATEST_COMFYUI = True"), names)
-    assert names["COMFY_REF"] == "v0.39.10"
-    exec(settings, names)  # The form of cell 1 does not take the choice back.
-    assert names["COMFY_REF"] == "v0.39.10" and "COMFY_REF: v0.39.10" in capsys.readouterr().out
-    exec(check, names)
+    assert "v0.39.10" in capsys.readouterr().out
     exec(settings, names)
-    assert names["COMFY_REF"] == "v0.39.0"
+    assert names["COMFY_REF"] == "latest"
+    # Setup and the update take "latest" as the same release.
+    assert runtime.installation.checked_ref("latest") == "v0.39.10"
+    assert runtime.installation.checked_ref("v0.3.60") == "v0.3.60"
+    with pytest.raises(ValueError):
+        runtime.installation.checked_ref("--upload-pack=x")
     monkeypatch.setattr(subprocess, "run", lambda args, **kw: SimpleNamespace(returncode=128, stdout=""))
     with pytest.raises(RuntimeError, match="最新リリースを取得できませんでした"):
         exec(check, names)
-    assert names["COMFY_REF"] == "v0.39.0"
+    with pytest.raises(RuntimeError):
+        runtime.installation.checked_ref("latest")
     update = notebook_cell("UPDATE_COMFYUI_NOW")
     assert update.startswith("#@title 11. ") and "runtime.update_comfyui(config, COMFY_REF)" in update
 
@@ -1582,12 +1622,12 @@ def test_tunnel_start_shows_a_pairing_code_instead_of_a_key_and_stop_revokes_eve
     assert f"ペアリングコード: {code[:4]}-{code[4:]}（10分間・1回だけ有効）" in output
     assert saved["cookie_secret"] not in output
     # The proxy holds its port before any application code runs and could take it.
-    assert [args[-1] for args in started.spawned[:-1]] == ["proxy", "supervise"]
+    assert [args[-1] for args in started.spawned[:-1]] == ["proxy", "helper", "supervise"]
     # The tunnel never points at ComfyUI itself, only at the authenticating proxy.
     assert started.spawned[-1][started.spawned[-1].index("--url") + 1] == "http://127.0.0.1:8189"
     # Over TCP: QUIC cannot get the UDP buffers it wants on Colab.
     assert started.spawned[-1][started.spawned[-1].index("--protocol") + 1] == "http2"
-    assert set(json.loads((tmp_path / "processes.json").read_text())) == {"supervisor", "proxy", "tunnel"}
+    assert set(json.loads((tmp_path / "processes.json").read_text())) == {"supervisor", "proxy", "helper", "tunnel"}
     with pytest.raises(RuntimeError, match="既に起動済みです"):
         runtime.service.start(config, "colab")  # One way at a time.
     # Another device: a new code, which replaces the first.
@@ -1614,8 +1654,8 @@ def test_colab_start_opens_no_tunnel_and_admits_only_the_forwarded_address(tmp_p
     assert asked == ["google.colab.kernel.proxyPort(8189)"]
     saved = json.loads((tmp_path / "session.json").read_text())
     assert saved == {"drive_folder": "ComfyUI-Colab", "mode": "colab", "origins": [address]}
-    assert [args[-1] for args in started.spawned] == ["proxy", "supervise"]  # Nothing is opened to the outside.
-    assert set(json.loads((tmp_path / "processes.json").read_text())) == {"supervisor", "proxy"}
+    assert [args[-1] for args in started.spawned] == ["proxy", "helper", "supervise"]  # Nothing is opened to the outside.
+    assert set(json.loads((tmp_path / "processes.json").read_text())) == {"supervisor", "proxy", "helper"}
     assert address + "/\n" in output and "ペアリングコード" not in output and not (tmp_path / "pairing.json").exists()
     assert runtime.messages.t("start.keep_running") in output
     with pytest.raises(RuntimeError, match="6-2で起動してから"):
@@ -1638,8 +1678,12 @@ def test_colab_start_stops_when_the_forwarded_address_is_not_usable(tmp_path, mo
 
 
 def test_connection_cells_start_one_way_each_and_only_the_tunnel_issues_codes():
-    colab, tunnel = notebook_cell('runtime.start(config, "colab")'), notebook_cell('runtime.start(config, "tunnel")')
+    colab, tunnel = notebook_cell('runtime.start(config, "colab"'), notebook_cell('runtime.start(config, "tunnel"')
     assert colab.startswith("#@title 6-1. ") and tunnel.startswith("#@title 6-2. ")
+    # The download tokens reach the Models button only when cell 1 allows it, and leave the notebook's variables.
+    for cell in (colab, tunnel, notebook_cell("runtime.start_with_access(")):
+        assert "tokens = runtime.colab_tokens() if USE_DOWNLOAD_TOKENS else {}" in cell and "tokens=tokens" in cell
+        assert "tokens = {}" in cell.split("tokens=tokens", 1)[1]
     assert "#@param" not in colab and "issue_pairing_code" not in colab
     assert 'NEW_PAIRING_CODE = False #@param {type:"boolean"}' in tunnel and "runtime.issue_pairing_code(config)" in tunnel
     import build_notebook
@@ -1823,16 +1867,16 @@ def test_access_start_runs_the_named_tunnel_without_exposing_its_token(tmp_path,
     assert "cloudflareaccess.com" not in output
     saved = (tmp_path / "session.json").read_text()
     assert json.loads(saved) == {"drive_folder": "ComfyUI-Colab", "mode": "access", "access": ACCESS}
-    assert [args[-1] for args in started.spawned] == ["proxy", "supervise", "run"]
+    assert [args[-1] for args in started.spawned] == ["proxy", "helper", "supervise", "run"]
     assert started.spawned[-1][started.spawned[-1].index("--protocol") + 1] == "http2"
     # Only cloudflared holds the token, in its environment: not its command line, a file or the output.
-    assert started.environments[-1]["TUNNEL_TOKEN"] == token and started.environments[:-1] == [None, None]
+    assert started.environments[-1]["TUNNEL_TOKEN"] == token and started.environments[:-1] == [None, None, None]
     assert all(token not in " ".join(map(str, args)) for args in started.spawned)
     assert token not in saved and token not in output and token not in (tmp_path / "tunnel.log").read_text()
     assert ACCESS["aud"] not in output  # Kept with the other secrets, and never shown.
     assert "https://comfy.example.com/\n" in output and "ペアリングコード" not in output
     assert not (tmp_path / "pairing.json").exists()
-    assert set(json.loads((tmp_path / "processes.json").read_text())) == {"supervisor", "proxy", "tunnel"}
+    assert set(json.loads((tmp_path / "processes.json").read_text())) == {"supervisor", "proxy", "helper", "tunnel"}
     monkeypatch.setattr(Path, "exists", lambda self: self.name == "processes.json")
     runtime.service.stop(config, save=False)
     monkeypatch.undo()
@@ -1886,7 +1930,7 @@ def test_access_team_comes_from_the_sign_in_the_hostname_redirects_to(tmp_path, 
     saved = json.loads((tmp_path / "session.json").read_text())
     assert saved["access"] == {"hostname": "comfy.example.com", "aud": ACCESS["aud"], "team": "another-team.cloudflareaccess.com"}
     assert "cloudflareaccess.com" not in capsys.readouterr().out
-    assert [args[-1] for args in started.spawned] == ["proxy", "supervise", "run"]
+    assert [args[-1] for args in started.spawned] == ["proxy", "helper", "supervise", "run"]
     # Running: a second start is refused before anything is asked or changed.
     asked.clear()
     with pytest.raises(RuntimeError, match="既に起動済みです"):
@@ -1900,10 +1944,10 @@ def test_access_cell_takes_secrets_from_colab_and_only_the_hostname_from_its_for
     assert cell.startswith("#@title 6-3. ")
     assert 'ACCESS_HOSTNAME = "" #@param {type:"string"}' in cell and cell.count("#@param") == 1
     assert "ACCESS_AUD =" not in cell and "ACCESS_EMAILS" not in cell and "ACCESS_TEAM_DOMAIN" not in cell
-    assert "runtime.start_with_access(config, ACCESS_HOSTNAME, audience, token)" in cell
+    assert "runtime.start_with_access(config, ACCESS_HOSTNAME, audience, token, tokens=tokens)" in cell
     assert 'userdata.get("CF_TUNNEL_TOKEN")' in cell and 'userdata.get("CF_ACCESS_AUD")' in cell
     # Neither secret stays in the notebook's variables, also not while the cell waits afterwards.
-    assert cell.rstrip().endswith('finally:\n    token = audience = ""\nruntime.keep_running()')
+    assert cell.rstrip().endswith('finally:\n    token = audience = ""\n    tokens = {}\nruntime.keep_running()')
     assert "http://127.0.0.1:8189" in cell  # Where the dashboard has to point the hostname: the proxy, never ComfyUI.
     unpack = notebook_cell("write_text(")
     assert '"PyJWT[crypto]>=2.8,<3"' in unpack.split("write_text(")[0]
@@ -1953,7 +1997,7 @@ def test_access_start_stops_when_the_tunnel_leads_anywhere_but_the_proxy(tmp_pat
         runtime.service.start_with_access({"drive_folder": "ComfyUI-Colab"}, "comfy.example.com", ACCESS["aud"], "eyJ" + "a" * 60)
     monkeypatch.undo()
     # The tunnel was up for a moment: it is taken down again, and no address is shown.
-    assert [args[-1] for args in started.spawned] == ["proxy", "supervise", "run"]
+    assert [args[-1] for args in started.spawned] == ["proxy", "helper", "supervise", "run"]
     assert "mode" not in json.loads((tmp_path / "session.json").read_text()) and not (tmp_path / "processes.json").exists()
     assert "https://comfy.example.com/" not in capsys.readouterr().out
 
@@ -1987,7 +2031,8 @@ def test_proxy_adds_the_stop_button_to_the_comfyui_page_and_nothing_else(private
 
         app = web.Application()
         app.router.add_route("*", "/{path:.*}", backend)
-        tag = b'<script defer src="/_colab/stop.js"></script></HEAD>'
+        tag = (b'<script defer src="/_colab/stop.js"></script><script defer src="/_colab/models.js"></script>'
+               b'<script defer src="/_colab/notices.js"></script></HEAD>')
         async with TestServer(app) as upstream:
             config = {"mode": "tunnel", "cookie_secret": "test-cookie-secret"}
             proxy = runtime.proxy.create_proxy(config, str(upstream.make_url("/")).rstrip("/"), secure_cookie=False)
@@ -2024,6 +2069,8 @@ def test_proxy_adds_the_stop_button_to_the_comfyui_page_and_nothing_else(private
                         assert f'const repository = "{runtime.stop_button.REPOSITORY_URL}";' in script and "__REPOSITORY__" not in script
                         assert runtime.stop_button.REPOSITORY_URL.startswith("https://github.com/") and 'rel = "noopener noreferrer"' in script
                         assert json.dumps(runtime.messages.t("menu.repository")) in script
+                        # Outputs as a ZIP, from the same dialog.
+                        assert json.dumps(runtime.messages.t("menu.zip")) in script and '"/_colab/outputs.zip"' in script
                 async with ClientSession() as stranger:
                     for route in (runtime.stop_button.STOP_SCRIPT_PATH, runtime.stop_button.STOP_PATH):
                         async with stranger.get(server.make_url(route)) as res:
@@ -2035,6 +2082,67 @@ def test_proxy_adds_the_stop_button_to_the_comfyui_page_and_nothing_else(private
         for address in ("", "javascript:alert(1)", "http://github.com/x/y"):  # Nothing but an https address is linked.
             runtime.stop_button.REPOSITORY_URL = address
             assert 'const repository = "";' in runtime.stop_button.stop_button_script()
+    asyncio.run(scenario())
+
+
+def test_page_tools_are_only_for_a_signed_in_browser_and_take_only_json(private, monkeypatch, storage):
+    from aiohttp import web, ClientSession, CookieJar
+    from aiohttp.test_utils import TestServer
+    (runtime.paths.BASE / "output/sub").mkdir(parents=True)
+    (runtime.paths.BASE / "output/sub/image.png").write_bytes(b"png" * 100)
+    (runtime.paths.BASE / "output/_output_images_will_be_put_here").write_bytes(b"")
+
+    async def scenario():
+        app = web.Application()
+        async def backend(request):
+            return web.Response(text="ComfyUI")
+
+        app.router.add_route("*", "/{path:.*}", backend)
+        tools = [runtime.page_tools.MODELS_SCRIPT_PATH, runtime.page_tools.NOTICES_SCRIPT_PATH, "/_colab/models/folders",
+                 "/_colab/models/download", "/_colab/models/ledger", "/_colab/notices", "/_colab/outputs", "/_colab/outputs.zip"]
+        async with TestServer(app) as upstream:
+            config = {"mode": "tunnel", "cookie_secret": "test-cookie-secret"}
+            proxy = runtime.proxy.create_proxy(config, str(upstream.make_url("/")).rstrip("/"), secure_cookie=False)
+            async with TestServer(proxy) as server:
+                async with ClientSession() as stranger:
+                    for route in tools:
+                        async with stranger.get(server.make_url(route)) as res:
+                            assert res.status == 401, route
+                async with ClientSession(cookie_jar=CookieJar(unsafe=True)) as client:
+                    signed_in(client, server)
+                    async with client.get(server.make_url(runtime.page_tools.MODELS_SCRIPT_PATH)) as res:
+                        script = await res.text()
+                        assert res.status == 200 and res.content_type == "application/javascript" and "__" not in script
+                        assert json.dumps(runtime.messages.t("model_menu.where_ledger")) in script
+                    async with client.get(server.make_url(runtime.page_tools.NOTICES_SCRIPT_PATH)) as res:
+                        assert json.dumps(runtime.messages.t("notices.drive_api")) in await res.text() and "__" not in await res.text()
+                    # A form of another site cannot send JSON, so nothing else is taken.
+                    async with client.post(server.make_url("/_colab/models/download"), data="url=x",
+                                           headers={"Content-Type": "application/x-www-form-urlencoded"}) as res:
+                        assert res.status == 415
+                    async with client.post(server.make_url("/_colab/models/download"), json={"url": "x" * 9000}) as res:
+                        assert res.status == 400
+                    async with client.post(server.make_url("/_colab/models/cancel"), json={},
+                                           headers={"Origin": "https://evil.example"}) as res:
+                        assert res.status == 403
+                    # Without the model helper: no notices, and a download says it cannot start.
+                    async with client.get(server.make_url("/_colab/notices?after=0")) as res:
+                        assert await res.json() == {"last": 0, "notices": []}
+                    async with client.post(server.make_url("/_colab/models/download"),
+                                           json={"url": "https://huggingface.co/a/b/blob/main/m.safetensors", "folder": "vae",
+                                                 "where": "drive"}) as res:
+                        assert res.status == 503
+                    async with client.get(server.make_url("/_colab/models/download")) as res:
+                        assert (await res.json())["state"] == "idle"
+                    # The outputs: how many and how large, then the ZIP itself, without the placeholder.
+                    async with client.get(server.make_url("/_colab/outputs")) as res:
+                        assert await res.json() == {"files": 1, "bytes": 300}
+                    async with client.get(server.make_url("/_colab/outputs.zip")) as res:
+                        assert res.status == 200 and res.content_type == "application/zip"
+                        assert "attachment" in res.headers["Content-Disposition"]
+                        import zipfile
+                        with zipfile.ZipFile(io.BytesIO(await res.read())) as archive:
+                            assert archive.namelist() == ["sub/image.png"] and archive.read("sub/image.png") == b"png" * 100
     asyncio.run(scenario())
 
 
@@ -2314,61 +2422,94 @@ def test_direct_access_refuses_a_place_someone_else_prepared(storage, view_comma
     assert not any(args[0] == "bindfs" for args, _ in view_commands["commands"])
 
 
-def test_models_are_linked_or_copied_as_setup_chose(storage, view_commands, monkeypatch, capsys):
+def test_models_are_listed_or_copied_as_setup_chose(storage, view_commands, monkeypatch, capsys):
     asked = []
-    monkeypatch.setattr(runtime.app_tree, "app_action", lambda action, *args, **kwargs: asked.append((action, *map(str, args))) or b"3")
+    monkeypatch.setattr(runtime.app_tree, "app_action", lambda action, *args, **kwargs: asked.append((action, *map(str, args))) or b"")
     models = runtime.drive.drive_root(storage) / "models"
     (models / "loras").mkdir()
     (models / "loras/style.safetensors").write_bytes(b"lora")
-    assert runtime.drive.sync_models({**storage, "model_access": "direct"}) == 3
-    assert asked == [("link-models", str(runtime.paths.DRIVE_MODELS))] and view_commands["mounted"]
-    assert runtime.messages.t("models.linked", linked=3) in capsys.readouterr().out
-    asked.clear()
-    assert runtime.drive.sync_models({**storage, "model_access": "copy"}) == 1  # As before: a copy in the runtime's cache.
+    # Fetched when used: nothing is copied or linked, ComfyUI lists Drive's models through the view.
+    assert runtime.drive.sync_models({**storage, "model_access": "fetch"}) == 0
+    assert asked == [] and view_commands["mounted"]
+    assert runtime.messages.t("models.listed_from_drive") in capsys.readouterr().out
+    assert runtime.drive.sync_models({**storage, "model_access": "copy"}) == 1
     assert [entry[:2] for entry in asked] == [("put", "models/loras/style.safetensors")]
     asked.clear()
     # A runtime set up before the choice existed copies too.
     assert runtime.drive.sync_models(storage) == 1 and asked[0][0] == "put"
 
 
-def test_links_to_drive_models_follow_drive_and_leave_local_models_alone(storage, tmp_path):
-    view, cache = tmp_path / "view", runtime.paths.BASE / "models"
-    (view / "loras/sdxl").mkdir(parents=True)
-    (view / "loras/sdxl/style.safetensors").write_bytes(b"on drive")
-    (view / "loras/placeholder").write_bytes(b"")
-    (view / "loras/upload.part").write_bytes(b"half")
-    (view / "checkpoints").mkdir()
-    (view / "checkpoints/base.safetensors").write_bytes(b"drive copy")
-    (cache / "checkpoints").mkdir(parents=True)
-    (cache / "checkpoints/base.safetensors").write_bytes(b"downloaded on this runtime")
+def test_comfyui_lists_the_runtime_models_first_then_drive_through_the_view(storage, tmp_path, monkeypatch):
+    # The link from ComfyUI's own models folder is not what this is about, and may not be allowed here.
+    monkeypatch.setattr(Path, "symlink_to", lambda self, target, target_is_directory=False: None)
+    view = tmp_path / "view"
+    (view / "loras").mkdir(parents=True)
+    (view / "ipadapter").mkdir()
+    (view / ".hidden").mkdir()
+    (view / "configs").mkdir()
+    # Settings of models.yaml and the folder of node code are not kinds of model, whatever Drive has.
+    for name in ("custom_nodes", "base_path", "is_default"):
+        (view / name).mkdir()
+    (runtime.paths.BASE / "environment/ComfyUI").mkdir(parents=True)
+    runtime.app_tree.app_tree_action("prepare", [str(view)], None, io.BytesIO())
+    listed = json.loads((runtime.paths.BASE / "models.yaml").read_text())
+    assert list(listed) == ["colab_drive_cache", "colab_drive"] and listed["colab_drive_cache"]["is_default"]
+    assert listed["colab_drive_cache"]["base_path"] == str(runtime.paths.BASE / "models")
+    drive = listed["colab_drive"]
+    assert drive["base_path"] == str(view) and "is_default" not in drive
+    assert drive["ipadapter"] == "ipadapter" and drive["loras"] == "loras" and ".hidden" not in drive and "configs" not in drive
+    assert "custom_nodes" not in drive
+    # Copied instead: only the runtime's own models.
+    runtime.app_tree.app_tree_action("prepare", [], None, io.BytesIO())
+    assert list(json.loads((runtime.paths.BASE / "models.yaml").read_text())) == ["colab_drive_cache"]
+
+
+def test_the_application_user_moves_to_its_working_folder_itself(monkeypatch):
+    # Root does not enter a folder the application user can write: env moves there after setpriv.
+    monkeypatch.setattr(runtime.commands, "drops_privileges", lambda: True)
+    command, cwd = runtime.commands.app_launch(["git", "status"], "/content/comfy-session/environment/ComfyUI")
+    assert cwd is None and command[0] == runtime.commands.SETPRIV
+    assert command[command.index("--") + 1:] == [runtime.commands.ENV, "--chdir", "/content/comfy-session/environment/ComfyUI",
+                                                 "--", "git", "status"]
+    assert runtime.commands.app_launch(["git"], None) == (runtime.commands.app_command(["git"]), None)
+    monkeypatch.setattr(runtime.commands, "drops_privileges", lambda: False)
+    assert runtime.commands.app_launch(["git"], "/somewhere") == (["git"], "/somewhere")
+
+
+def test_the_dialogs_open_below_their_buttons_and_close_on_a_click_outside():
+    # ComfyUI's CSS sets the margin of dialogs to 0, which would put them in the top left corner.
+    stop = runtime.stop_button.stop_button_script()
+    models = runtime.page_tools.models_script()
+    for script in (stop, models):
+        assert "__ANCHOR_POPUP__" not in script and "const anchorPopup" in script and "showModal" in script
+        assert "open();" in script
+    assert "anchorPopup(dialog, button, () => !busy)" in stop
+
+
+def test_outputs_are_summed_and_zipped_without_links_or_the_placeholder(storage, tmp_path):
+    output = runtime.paths.BASE / "output"
+    (output / "day").mkdir(parents=True)
+    (output / "day/a.png").write_bytes(b"a" * 10)
+    (output / "b.mp4").write_bytes(b"b" * 5)
+    (output / "_output_images_will_be_put_here").write_bytes(b"")
+    (tmp_path / "secret").write_bytes(b"not an output")
     try:
-        (tmp_path / "probe").symlink_to(view)
+        (output / "key").symlink_to(tmp_path / "secret")
     except OSError:
-        pytest.skip("this account may not create symbolic links")
+        pass  # This account may not create symbolic links: the rest still holds.
     sink = io.BytesIO()
-    runtime.app_tree.app_tree_action("link-models", [str(view)], None, sink)
-    link = cache / "loras/sdxl/style.safetensors"
-    assert sink.getvalue() == b"1" and link.is_symlink() and link.read_bytes() == b"on drive"
-    # Not markers or unfinished uploads, and never in place of a model this runtime has itself.
-    assert not (cache / "loras/placeholder").exists() and not (cache / "loras/upload.part").exists()
-    assert not (cache / "checkpoints/base.safetensors").is_symlink()
-    assert (cache / "checkpoints/base.safetensors").read_bytes() == b"downloaded on this runtime"
-    assert [file.name for file in runtime.filesystem.regular_files(cache)] == ["base.safetensors"]  # Links are not saved to Drive.
-    # Run again: nothing new. Removed from Drive: the link goes, other links and files stay.
-    (view / "loras/other.safetensors").write_bytes(b"another")
+    runtime.app_tree.app_tree_action("output-summary", [], None, sink)
+    assert json.loads(sink.getvalue()) == {"files": 2, "bytes": 15}
     sink = io.BytesIO()
-    runtime.app_tree.app_tree_action("link-models", [str(view)], None, sink)
-    assert sink.getvalue() == b"1"
-    (view / "loras/sdxl/style.safetensors").unlink()
-    sink = io.BytesIO()
-    runtime.app_tree.app_tree_action("link-models", [str(view)], None, sink)
-    assert sink.getvalue() == b"0" and not os.path.lexists(link) and (cache / "loras/other.safetensors").is_symlink()
-    assert (cache / "checkpoints/base.safetensors").exists()
+    runtime.app_tree.app_tree_action("zip-output", [], None, sink)
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(sink.getvalue())) as archive:
+        assert sorted(archive.namelist()) == ["b.mp4", "day/a.png"]
 
 
 def test_notebook_offers_the_choice_and_releases_the_view_before_unmounting_drive(monkeypatch):
     settings, setup, stop = notebook_cell("DRIVE_FOLDER_NAME"), notebook_cell("runtime.setup("), notebook_cell("STOP_NOW = False")
-    assert 'MODEL_ACCESS = "direct" #@param ["direct", "copy"]' in settings
+    assert 'MODEL_ACCESS = "fetch" #@param ["fetch", "copy"]' in settings
     assert "model_access=MODEL_ACCESS" in setup
     assert stop.index("runtime.hide_drive_models()") < stop.index("drive.flush_and_unmount()")
     order = []
@@ -2386,14 +2527,14 @@ def test_download_progress_is_a_bar_in_the_notebook_and_plain_lines_elsewhere(mo
     megabyte = 1048576
     monkeypatch.setitem(sys.modules, "tqdm", None)
     monkeypatch.setitem(sys.modules, "tqdm.auto", None)  # Not installed.
-    plain = runtime.downloads.download_progress(200 * megabyte)
+    plain = runtime.downloads.progress_bar(200 * megabyte, "x")
     for _ in range(50):
         plain.update(4 * megabyte)
     plain.close()
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 10 and lines[0] == runtime.messages.t("download.progress", done=20, total=200, percent=10)
     assert lines[-1] == runtime.messages.t("download.progress", done=200, total=200, percent=100)
-    unknown = runtime.downloads.download_progress(0)  # The site did not say how large the file is.
+    unknown = runtime.downloads.progress_bar(0, "x")  # The site did not say how large the file is.
     for _ in range(300):
         unknown.update(4 * megabyte)
     assert capsys.readouterr().out.splitlines() == [runtime.messages.t("download.progress_size", done=512), runtime.messages.t("download.progress_size", done=1024)]
@@ -2412,9 +2553,9 @@ def test_download_progress_is_a_bar_in_the_notebook_and_plain_lines_elsewhere(mo
 
     monkeypatch.setitem(sys.modules, "tqdm", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "tqdm.auto", SimpleNamespace(tqdm=Bar))
-    bar = runtime.downloads.download_progress(200 * megabyte)
+    bar = runtime.downloads.progress_bar(200 * megabyte, "x")
     assert bar is bars[0] and bar.options["total"] == 200 * megabyte and bar.options["unit"] == "B" and bar.options["unit_scale"]
-    assert runtime.downloads.download_progress(0).options["total"] is None
+    assert runtime.downloads.progress_bar(0, "x").options["total"] is None
 
 
 @pytest.mark.parametrize("failing", [False, True])
@@ -2422,7 +2563,7 @@ def test_model_download_reports_its_progress_and_always_ends_the_bar(storage, mo
     bars = []
 
     class Bar:
-        def __init__(self, total):
+        def __init__(self, total, label):
             self.total, self.done, self.closed = total, 0, False
             bars.append(self)
 
@@ -2433,8 +2574,9 @@ def test_model_download_reports_its_progress_and_always_ends_the_bar(storage, mo
             self.closed = True
 
     class Response:
-        status_code = 200
-        headers = {"Content-Type": "application/octet-stream", "Content-Length": "9"}
+        def __init__(self):
+            self.headers = {"Content-Type": "application/octet-stream", "Content-Length": "9"}
+            self.pieces = [b"abc", b"def"] + ([OSError("connection reset")] if failing else [b"ghi"])
 
         def __enter__(self):
             return self
@@ -2442,59 +2584,67 @@ def test_model_download_reports_its_progress_and_always_ends_the_bar(storage, mo
         def __exit__(self, *args):
             pass
 
-        def iter_content(self, size):
-            yield b"abc"
-            yield b"def"
-            if failing:
-                raise OSError("connection reset")
-            yield b"ghi"
+        def read(self, size):
+            piece = self.pieces.pop(0) if self.pieces else b""
+            if isinstance(piece, Exception):
+                raise piece
+            return piece
 
-    monkeypatch.setattr(runtime.downloads, "download_progress", Bar)
-    monkeypatch.setattr(runtime.downloads, "checked_https_url", lambda url: SimpleNamespaceHost())
-    session = type("Session", (), {"get": lambda self, url, **kwargs: Response()})()
-    target = runtime.paths.PRIVATE / "model.part"
+    monkeypatch.setattr(runtime.downloads, "progress_bar", Bar)
+    monkeypatch.setattr(runtime.downloads, "open_download", lambda url, token, seen=None: Response())
+    link = "https://huggingface.co/a/b/blob/main/m.safetensors"
     if failing:
-        with pytest.raises(OSError):
-            runtime.downloads.stream_model(session, "https://huggingface.co/a/b/resolve/main/m.safetensors", target)
+        with pytest.raises(RuntimeError):
+            runtime.downloads.download(storage, link, "vae", where="ledger")
+        assert not [p for p in (runtime.paths.BASE / "models").rglob("*") if p.is_file()]
     else:
-        digest, _ = runtime.downloads.stream_model(session, "https://huggingface.co/a/b/resolve/main/m.safetensors", target)
+        key, message = runtime.downloads.download(storage, link, "vae", where="ledger")
         import hashlib
-        assert digest == hashlib.sha256(b"abcdefghi").hexdigest()
+        assert hashlib.sha256(b"abcdefghi").hexdigest() in message
     assert bars[0].total == 9 and bars[0].done == (6 if failing else 9) and bars[0].closed
 
 
-class SimpleNamespaceHost:
-    hostname = "huggingface.co"
+def test_downloads_for_the_page_send_their_progress_instead_of_drawing_a_bar(storage, monkeypatch):
+    fake_requests(monkeypatch, [{"data": b"page model", "headers": {"Content-Length": "10"}}])
+    events = []
+    progress = runtime.downloads.Progress(events.append)
+    key, _ = runtime.downloads.download(storage, "https://huggingface.co/a/b/blob/main/m.safetensors", "vae", "", "drive",
+                                        progress=progress, copy_now=False)
+    assert progress.bar is None and events[0]["state"] == "running" and events[0]["total"] == 10
+    # Copying to Drive is left to whoever asked: the helper copies it in the background.
+    assert not (runtime.drive.drive_root(storage) / "models" / key).exists()
+    assert key in runtime.ledger.read_ledger(runtime.drive.drive_root(storage) / "model-sources.json")
 
 
 def test_model_for_this_runtime_only_never_reaches_drive(storage, monkeypatch, capsys):
     drive_models = runtime.drive.drive_root(storage) / "models"
     link = "https://huggingface.co/author/repo/blob/main/split/model.safetensors"
     fake_requests(monkeypatch, [{"data": b"runtime model"}])
-    runtime.downloads.fetch_model(storage, link, "vae", runtime_only=True)
+    runtime.downloads.fetch_model(storage, link, "vae", where="runtime")
     local = runtime.paths.BASE / "models/vae/model.safetensors"
     assert local.read_bytes() == b"runtime model"
     assert not (drive_models / "vae").exists() and list(drive_models.rglob("*")) == []
-    assert runtime.messages.t("download.saved_runtime") in capsys.readouterr().out
-    # Nothing unfinished stays behind where the download was checked.
-    assert list((runtime.paths.PRIVATE / "downloads").iterdir()) == []
+    assert "vae/model.safetensors" in capsys.readouterr().out
+    assert not (runtime.drive.drive_root(storage) / "model-sources.json").exists()
     # Saving the environment sends the runtime's new models to Drive, but not this one.
     (runtime.paths.BASE / "models/vae/from-manager.safetensors").write_bytes(b"downloaded in ComfyUI")
     runtime.drive.save_new_cache_models(storage, force=True)
     assert sorted(p.name for p in (drive_models / "vae").iterdir()) == ["from-manager.safetensors"]
-    # The same name again is refused before and after downloading, and a wrong hash leaves nothing.
-    fake_requests(monkeypatch, [{"data": b"again"}])
-    with pytest.raises(FileExistsError, match=re.escape(runtime.messages.t("download.exists_runtime"))):
-        runtime.downloads.fetch_model(storage, link, "vae", runtime_only=True)
+    # The same name again is refused before and after downloading.
+    opener, _ = fake_requests(monkeypatch, [{"data": b"again"}])
+    with pytest.raises(FileExistsError):
+        runtime.downloads.fetch_model(storage, link, "vae", where="runtime")
+    assert not opener.calls
     fake_requests(monkeypatch, [{"data": b"served", "headers": {"Content-Disposition": 'attachment; filename="model.safetensors"'}}])
-    with pytest.raises(FileExistsError, match=re.escape(runtime.messages.t("download.exists_runtime"))):
-        runtime.downloads.fetch_model(storage, "https://civitai.com/api/download/models/12345", "vae", runtime_only=True)
-    fake_requests(monkeypatch, [{"data": b"tampered"}])
-    with pytest.raises(RuntimeError, match="SHA256"):
-        runtime.downloads.fetch_model(storage, link, "loras", "checked.safetensors", "0" * 64, runtime_only=True)
-    assert not (runtime.paths.BASE / "models/loras/checked.safetensors").exists()
-    assert list((runtime.paths.PRIVATE / "downloads").iterdir()) == [] and local.read_bytes() == b"runtime model"
-    # Without the option the same link goes to Drive as it always did.
+    with pytest.raises(FileExistsError):
+        runtime.downloads.fetch_model(storage, "https://civitai.com/api/download/models/12345", "vae", where="runtime")
+    assert local.read_bytes() == b"runtime model"
+    # A model recorded in the ledger stays off Drive too: it is fetched from its URL when needed.
+    fake_requests(monkeypatch, [{"data": b"ledger model"}])
+    runtime.downloads.fetch_model(storage, link, "loras", "ledger.safetensors", where="ledger")
+    runtime.drive.save_new_cache_models(storage, force=True)
+    assert not (drive_models / "loras/ledger.safetensors").exists()
+    # Saved for Drive, the same link goes there as well.
     fake_requests(monkeypatch, [{"data": b"kept model"}])
     runtime.downloads.fetch_model(storage, link, "loras", "kept.safetensors")
     assert (drive_models / "loras/kept.safetensors").read_bytes() == b"kept model"
@@ -2505,7 +2655,10 @@ def test_notebook_cells_for_setup_download_and_status_are_as_a_user_needs_them()
     setup, download, status = notebook_cell("runtime.setup("), notebook_cell("runtime.fetch_model("), notebook_cell("RUN_CONNECTION_DIAGNOSIS")
     # The long setup log scrolls inside a bounded area, set before anything is printed.
     assert setup.index("setIframeHeight(0, true, {maxHeight: 300})") < setup.index("runtime.setup(")
-    assert 'RUNTIME_ONLY = False #@param {type:"boolean"}' in download and "runtime_only=RUNTIME_ONLY" in download
+    assert 'SAVE_TO = "drive" #@param ["drive", "ledger", "runtime"]' in download
+    assert "runtime.fetch_model(config, MODEL_URL, MODEL_FOLDER, MODEL_FILENAME, SAVE_TO, tokens)" in download
+    assert "tokens = runtime.colab_tokens() if USE_DOWNLOAD_TOKENS else {}" in download and "SHA256" not in download
+    assert "helper.log" in notebook_cell("supervisor.log")
     assert "RUN_ISOLATION_CHECK" not in status and "isolation_report" not in status
     # Nothing in the notebook's own text refers to how it used to work.
     for language in ("JP", "EN"):
@@ -2725,3 +2878,129 @@ def test_each_file_belongs_to_one_part(parts, component):
 def test_only_known_parts_can_be_packed(saving, component):
     with pytest.raises(ValueError):
         runtime.app_tree.app_tree_action("archive", [component], None, io.BytesIO())
+
+
+def test_a_ledger_model_is_fetched_from_its_url_and_checked_against_the_ledger(storage, monkeypatch):
+    import hashlib
+    data = b"model from the ledger"
+    book = runtime.ledger.for_config(storage)
+    book.record("loras/a.safetensors", "https://huggingface.co/a/b/resolve/" + "c" * 40 + "/a.safetensors",
+                "https://huggingface.co/a/b/blob/main/a.safetensors", hashlib.sha256(data).hexdigest(), len(data))
+    book.record("loras/bad.safetensors", "https://civitai.com/api/download/models/7", "", "0" * 64, len(data))
+    notices = []
+    fetcher = runtime.fetching.Fetcher(storage, notify=notices.append)
+    opener, _ = fake_requests(monkeypatch, [{"data": data}])
+    assert fetcher.ensure_local("loras/a.safetensors") == runtime.paths.BASE / "models/loras/a.safetensors"
+    assert (runtime.paths.BASE / "models/loras/a.safetensors").read_bytes() == data
+    assert opener.calls[0][0].endswith("/resolve/" + "c" * 40 + "/a.safetensors")
+    assert [n["state"] for n in notices][0] == "running" and notices[-1]["state"] == "done" and notices[-1]["source"] == "url"
+    # Already there: nothing is downloaded again.
+    assert fetcher.ensure_local("loras/a.safetensors") and len(opener.calls) == 1
+    # Not what the ledger says: nothing is kept, and with no copy on Drive the node is told why.
+    fake_requests(monkeypatch, [{"data": data}])
+    with pytest.raises(runtime.ledger.Failure, match=re.escape(runtime.messages.t("fetch.hash_mismatch"))):
+        fetcher.ensure_local("loras/bad.safetensors")
+    assert not (runtime.paths.BASE / "models/loras/bad.safetensors").exists() and notices[-1]["state"] == "failed"
+    # A model on Drive whose URL fails is read from Drive as it is.
+    on_drive = runtime.drive.drive_root(storage) / "models/loras/bad.safetensors"
+    on_drive.parent.mkdir(parents=True, exist_ok=True)
+    on_drive.write_bytes(data)
+    fetcher = runtime.fetching.Fetcher({**storage, "model_source": "url"}, notify=notices.append)
+    monkeypatch.setattr(fetcher, "_from_drive_copy", lambda *args: (_ for _ in ()).throw(OSError("no pread here")))
+    fake_requests(monkeypatch, [{"data": data}])
+    assert fetcher.ensure_local("loras/bad.safetensors") is None and notices[-1]["state"] == "fallback"
+
+
+def test_a_fetch_that_would_fill_the_disk_is_not_tried(storage, monkeypatch):
+    runtime.ledger.for_config(storage).record("checkpoints/huge.safetensors", "https://civitai.com/api/download/models/9", "", "", 10 ** 12)
+    fetcher = runtime.fetching.Fetcher(storage)
+    opener, _ = fake_requests(monkeypatch, [])
+    monkeypatch.setattr(fetcher.tree, "free", lambda parts: 50 * 1024 ** 3)
+    with pytest.raises(runtime.ledger.Failure, match="1000.0 GB|931.3 GB"):
+        fetcher.ensure_local("checkpoints/huge.safetensors")
+    assert not opener.calls
+
+
+def load_model_hooks(monkeypatch, tmp_path, ledger_models, found):
+    """model_hooks.py with stand-ins for ComfyUI's folder_paths and model management."""
+    import importlib.util
+    from types import ModuleType, SimpleNamespace
+    runtime_models, view = tmp_path / "runtime-models", tmp_path / "view"
+    (runtime_models / "loras").mkdir(parents=True)
+    (view / "loras").mkdir(parents=True)
+    mirror = tmp_path / "mirror.json"
+    mirror.write_text(json.dumps({"version": 1, "models": ledger_models}))
+    folder_paths = ModuleType("folder_paths")
+    folder_paths.folder_names_and_paths = {"loras": ([str(runtime_models / "loras"), str(view / "loras")], {".safetensors"})}
+    folder_paths.map_legacy = lambda name: name
+    folder_paths.filter_files_extensions = lambda files, extensions: [f for f in files if Path(f).suffix in extensions]
+    folder_paths.get_full_path = lambda folder, name: found.get(name)
+    folder_paths.get_filename_list = lambda folder: ["local.safetensors"]
+    management = ModuleType("comfy.model_management")
+    management.processing_interrupted = lambda: False
+    management.InterruptProcessingException = type("InterruptProcessingException", (Exception,), {})
+    comfy = ModuleType("comfy")
+    comfy.model_management = management
+    for name, module in (("folder_paths", folder_paths), ("comfy", comfy), ("comfy.model_management", management)):
+        monkeypatch.setitem(sys.modules, name, module)
+    for name, value in (("MODELS", runtime_models), ("DRIVE_MODELS", view), ("LEDGER", mirror), ("HELPER", tmp_path / "helper.sock")):
+        monkeypatch.setenv("COMFY_COLAB_" + name, str(value))
+    spec = importlib.util.spec_from_file_location("model_hooks_under_test", ROOT / "runtime/model_hooks.py")
+    hooks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hooks)
+    hooks.install()
+    return hooks, folder_paths, runtime_models, view
+
+
+def test_comfyui_lists_ledger_models_and_asks_for_them_only_while_a_node_runs(tmp_path, monkeypatch):
+    entry = {"url": "https://example/x", "size": 1}
+    ledger_models = {"loras/ledger.safetensors": entry, "loras/gone.safetensors": {**entry, "removed": True},
+                     "loras/notes.txt": entry, "vae/other.safetensors": entry, "../escape.safetensors": entry}
+    found = {}
+    hooks, folder_paths, runtime_models, view = load_model_hooks(monkeypatch, tmp_path, ledger_models, found)
+    assert folder_paths.get_filename_list("loras") == ["ledger.safetensors", "local.safetensors"]
+    asked = []
+    monkeypatch.setattr(hooks, "fetch", lambda key, interrupted: asked.append(key) or "ok")
+    # Listing and reading metadata outside a run: no download starts.
+    assert folder_paths.get_full_path("loras", "ledger.safetensors") is None and asked == []
+    results = []
+
+    def node():
+        found["on-drive.safetensors"] = str(view / "loras/on-drive.safetensors")
+        results.append(folder_paths.get_full_path("loras", "ledger.safetensors"))
+        results.append(folder_paths.get_full_path("loras", "on-drive.safetensors"))
+        found["here.safetensors"] = str(runtime_models / "loras/here.safetensors")
+        results.append(folder_paths.get_full_path("loras", "here.safetensors"))
+        hooks.fetch = lambda key, interrupted: "fallback"
+        results.append(folder_paths.get_full_path("loras", "on-drive.safetensors"))
+    worker = threading.Thread(target=node, name="prompt_worker")
+    worker.start()
+    worker.join()
+    assert results == [str(runtime_models / "loras/ledger.safetensors"), str(runtime_models / "loras/on-drive.safetensors"),
+                       str(runtime_models / "loras/here.safetensors"), str(view / "loras/on-drive.safetensors")]
+    assert asked == ["loras/ledger.safetensors", "loras/on-drive.safetensors"]  # Not for a model the runtime has.
+
+
+def test_the_model_helper_gives_comfyui_only_fetching(storage, monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    helper = runtime.helper.Helper(storage)
+    assert set(helper.operations(0)) == {"download", "folders", "ledger", "ledger-remove", "notices", "fetch"}
+    helper.app_uid = 999
+    assert set(helper.operations(999)) == {"fetch"}
+    assert helper.operations(1000) == {}
+    # Notices are numbered, and only the latest are kept.
+    for number in range(runtime.helper.NOTICES_KEPT + 5):
+        helper.notices({"state": "running", "name": f"m{number}"})
+    kept = helper.notices.after(0)
+    assert kept["last"] == runtime.helper.NOTICES_KEPT + 5 and len(kept["notices"]) == runtime.helper.NOTICES_KEPT
+    assert [n["name"] for n in helper.notices.after(kept["last"] - 2)["notices"]] == [
+        f"m{runtime.helper.NOTICES_KEPT + 3}", f"m{runtime.helper.NOTICES_KEPT + 4}"]
+    # The ledger as the page lists it, and removing from it keeps the entry, marked removed.
+    runtime.ledger.for_config(storage).record("vae/v.safetensors", "https://civitai.com/api/download/models/3",
+                                              "https://civitai.com/models/1?modelVersionId=3", "", 5)
+    answers = []
+    helper.ledger_listing({}, answers.append, threading.Event())
+    assert answers[-1]["models"] == [{"key": "vae/v.safetensors", "page": "https://civitai.com/models/1?modelVersionId=3", "size": 5}]
+    helper.ledger_remove({"key": "vae/v.safetensors"}, answers.append, threading.Event())
+    assert answers[-1]["result"] == "ok" and runtime.ledger.for_config(storage).entries() == {}
+    assert runtime.ledger.read_ledger(runtime.drive.drive_root(storage) / "model-sources.json")["vae/v.safetensors"]["removed"]

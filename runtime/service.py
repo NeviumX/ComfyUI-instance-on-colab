@@ -11,7 +11,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from . import app_tree, cloudflare, commands, environment, filesystem, pairing, paths, stop_button
+from . import app_tree, cloudflare, commands, downloads, environment, fetching, filesystem, helper, pairing, paths, stop_button
 from .messages import t
 
 
@@ -29,18 +29,32 @@ def run_diagnosis():
     commands.run(commands.own_command("diagnose"), cwd=commands.OWN_DIRECTORY, timeout=600)
 
 
+HOOKS = Path(__file__).resolve().with_name("model_hooks.py")
+
+
 def backend_command(config):
+    """ComfyUI's command line. It starts through model_hooks.py, which adds the ledger and model fetching."""
     repo = paths.BASE / "environment/ComfyUI"
-    return [str(paths.BASE / ".venv/bin/python"), str(repo / "main.py"),
+    extra = [str(argument) for argument in config.get("extra_args", ())]
+    return [str(paths.BASE / ".venv/bin/python"), str(HOOKS),
             "--listen", "127.0.0.1", "--port", "8188", "--enable-manager",
             "--base-directory", str(repo), "--user-directory", str(repo / "user"),
             "--input-directory", str(paths.BASE / "input"), "--output-directory", str(paths.BASE / "output"),
             "--temp-directory", str(paths.BASE / "temp"), "--extra-model-paths-config", str(paths.BASE / "models.yaml"),
             "--database-url", "sqlite:///" + str(paths.BASE / "database/comfyui.db"),
             # Only where setup installed and tried it: a runtime set up before that has no package.
-            *(["--use-sage-attention"] if config.get("sage_attention") else []),
-            # One named optimization: --fast alone turns on every experimental one ComfyUI has.
-            *(["--fast", "fp16_accumulation"] if config.get("fp16_accumulation") else [])]
+            *(["--use-sage-attention"] if config.get("sage_attention") and "--use-sage-attention" not in extra else []),
+            # Last: an argument such as --fast takes the words after it as its values.
+            *extra]
+
+
+def backend_environment(config):
+    """ComfyUI's environment: the application's, and where model_hooks.py finds what it needs."""
+    view = str(paths.DRIVE_MODELS) if config.get("model_access") == "fetch" else ""
+    return {**commands.application_environment(),
+            "COMFY_COLAB_MAIN": str(paths.BASE / "environment/ComfyUI/main.py"),
+            "COMFY_COLAB_HELPER": str(helper.socket_path()), "COMFY_COLAB_MODELS": str(paths.BASE / "models"),
+            "COMFY_COLAB_DRIVE_MODELS": view, "COMFY_COLAB_LEDGER": str(paths.SHARED / paths.LEDGER_NAME)}
 
 
 def supervise(config):
@@ -54,11 +68,11 @@ def supervise(config):
                 filesystem.private_write(paths.PRIVATE / "checkpoint-status.json", json.dumps({"ok": False, "error": str(exc)}))
                 print(t("supervisor.autosave_failed"), flush=True)
     threading.Thread(target=save_loop, daemon=True).start()
-    env = commands.application_environment()
+    env = backend_environment(config)
     for _ in range(5):
         with (paths.PRIVATE / "comfy.log").open("a") as log:
-            child = subprocess.Popen(commands.app_command(backend_command(config)), cwd=paths.BASE / "environment/ComfyUI", env=env,
-                                     stdout=log, stderr=subprocess.STDOUT)
+            command, cwd = commands.app_launch(backend_command(config), paths.BASE / "environment/ComfyUI")
+            child = subprocess.Popen(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
             child.wait()
         try:
             environment.checkpoint(config, force=True)
@@ -86,7 +100,7 @@ def colab_forwarded_address(port):
     return f"https://{parts.netloc}/"
 
 
-def start_with_access(config, hostname, audience, tunnel_token):
+def start_with_access(config, hostname, audience, tunnel_token, tokens=None):
     """Start behind a named Cloudflare tunnel whose hostname Cloudflare Access protects."""
     access = cloudflare.access_settings(hostname, audience)
     token = (tunnel_token or "").strip()
@@ -95,13 +109,14 @@ def start_with_access(config, hostname, audience, tunnel_token):
     if (paths.PRIVATE / "processes.json").exists():
         raise RuntimeError(t("start.already_running"))
     access["team"] = cloudflare.access_team_domain(access["hostname"])
-    start(config, "access", access=access, tunnel_token=token)
+    start(config, "access", access=access, tunnel_token=token, tokens=tokens)
 
 
-def start(config, mode, access=None, tunnel_token=""):
+def start(config, mode, access=None, tunnel_token="", tokens=None):
     """Start ComfyUI and make it reachable: mode "colab" through Colab's port forwarding,
     "tunnel" through a Quick Tunnel that asks each browser for a pairing code, "access"
-    through a named tunnel on a hostname that Cloudflare Access protects."""
+    through a named tunnel on a hostname that Cloudflare Access protects.
+    tokens: the download tokens the Models button on ComfyUI's page may use, {secret name: token}."""
     import requests
     if mode not in ("colab", "tunnel", "access") or (mode == "access") != bool(access and tunnel_token):
         raise ValueError(mode)
@@ -122,6 +137,10 @@ def start(config, mode, access=None, tunnel_token=""):
     else:
         config["access"] = access  # Not the tunnel's token: only cloudflared is given that.
     filesystem.private_write(paths.CONFIG, json.dumps(config))
+    filesystem.private_write(paths.PRIVATE / "tokens.json", json.dumps(
+        {k: v for k, v in (tokens or {}).items() if k in downloads.TOKEN_NAMES and v}))
+    if config.get("drive_api") and not fetching.hand_over_drive_token():
+        print(t("start.drive_api_unavailable"))
     processes = {}
 
     def launch(name):
@@ -148,6 +167,7 @@ def start(config, mode, access=None, tunnel_token=""):
             time.sleep(1)
         else:
             raise RuntimeError(t("start.proxy_not_started"))
+        launch("helper")
         launch("supervisor")
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
@@ -317,8 +337,9 @@ def stop(config, save=True):
     commands.stop_app_processes()
     for watch in stop_button.STOP_WATCH:
         watch.set()
-    for name in ("pairing.json", "stop-request.json", "stop-status.json"):
+    for name in ("pairing.json", "stop-request.json", "stop-status.json", "tokens.json", "drive-token.json"):
         (paths.PRIVATE / name).unlink(missing_ok=True)
+    helper.socket_path().unlink(missing_ok=True)
     for name in SESSION_KEYS:
         config.pop(name, None)
     filesystem.private_write(paths.CONFIG, json.dumps(config))

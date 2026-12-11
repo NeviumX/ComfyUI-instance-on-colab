@@ -31,6 +31,8 @@ with tempfile.TemporaryDirectory(prefix="comfy-colab-check-") as temporary:
     runtime.paths.PRIVATE = root / "private"
     runtime.paths.DRIVE_MOUNT = runtime.paths.PRIVATE / "drive"
     runtime.paths.PRIVATE.mkdir(mode=0o700)
+    runtime.paths.SHARED = root / "shared"
+    runtime.paths.SHARED.mkdir(mode=0o755)
     config = {"drive_folder": "ComfyUI-Colab", "python": "3.12"}
     models = runtime.paths.DRIVE_MOUNT / "MyDrive/ComfyUI-Colab/models"
     models.mkdir(parents=True)
@@ -322,46 +324,85 @@ with tempfile.TemporaryDirectory(prefix="comfy-colab-check-") as temporary:
         runtime.commands.run = actual_run
         runtime.paths.DRIVE_MODELS = root / "drive-models"
         try:
-            direct = {**config, "model_access": "direct"}
+            fetch = {**config, "model_access": "fetch", "drive_api": False}
             (models / "loras").mkdir()
-            (models / "loras/style.safetensors").write_bytes(b"style lora on Drive")
-            (models / "loras/placeholder").write_bytes(b"")
+            (models / "loras/style.safetensors").write_bytes(b"style lora on Drive" * 1000)
             personal = runtime.paths.DRIVE_MOUNT / "MyDrive/personal.txt"
             personal.write_text("not a model")
             for path in (models / "loras", models / "loras/style.safetensors", personal):
                 path.chmod(0o700 if path.is_dir() else 0o600)
-            local_copy = cached.read_bytes()
-            assert runtime.drive.sync_models(direct) == 1  # The other Drive models are already here as files of this runtime.
-            link = runtime.paths.BASE / "models/loras/style.safetensors"
-            assert link.is_symlink() and cached.read_bytes() == local_copy and not cached.is_symlink()
-            assert not (runtime.paths.BASE / "models/loras/placeholder").exists()
-            seen = as_app("import sys; print(open(sys.argv[1], 'rb').read().decode())", link)
-            assert seen.stdout.strip() == "style lora on Drive", seen
-            for attempt in (f"open({str(link)!r}, 'ab').write(b'x')", f"import os; os.remove({str(runtime.paths.DRIVE_MODELS / 'loras/style.safetensors')!r})",
+            assert runtime.drive.sync_models(fetch) == 0  # Nothing is copied or linked: ComfyUI lists the view.
+            in_view = runtime.paths.DRIVE_MODELS / "loras/style.safetensors"
+            seen = as_app("import sys; print(len(open(sys.argv[1], 'rb').read()))", in_view)
+            assert seen.stdout.strip() == str(19 * 1000), seen
+            for attempt in (f"open({str(in_view)!r}, 'ab').write(b'x')", f"import os; os.remove({str(in_view)!r})",
                             f"open({str(runtime.paths.DRIVE_MODELS / 'new.safetensors')!r}, 'wb')",
                             f"open({str(models / 'loras/style.safetensors')!r}, 'rb')", f"open({str(personal)!r}, 'rb')",
                             f"import os; os.listdir({str(runtime.paths.DRIVE_MODELS / '..' / 'private')!r})"):
                 refused = as_app(attempt)
                 assert refused.returncode and ("Error" in refused.stderr), (attempt, refused)
-            assert (models / "loras/style.safetensors").read_bytes() == b"style lora on Drive"
-            print("PASS: Drive's models are read in place through a read-only view of that folder alone")
+            print("PASS: ComfyUI reads Drive's models through a read-only view of that folder alone")
 
-            # The links are not models of this runtime: saving does not send them back to Drive.
+            # A node uses it: the helper copies it from the mount in parallel, as a file of the application user.
+            runtime.app_tree.app_action("prepare", runtime.paths.DRIVE_MODELS)
+            notices = []
+            fetcher = runtime.fetching.Fetcher(fetch, notify=notices.append, owner=runtime.ledger.app_owner())
+            fetched = fetcher.ensure_local("loras/style.safetensors")
+            assert fetched == runtime.paths.BASE / "models/loras/style.safetensors"
+            assert fetched.read_bytes() == (models / "loras/style.safetensors").read_bytes()
+            assert fetched.stat().st_uid == account.pw_uid and notices[-1]["state"] == "done"
+            assert notices[-1]["source"] == "drive_copy"  # The Drive API was turned off.
+            # Already on Drive: saving does not send it back.
             before_save = sorted(p.name for p in (models / "loras").iterdir())
-            runtime.drive.save_new_cache_models(direct, force=True)
+            runtime.drive.save_new_cache_models(fetch, force=True)
             assert sorted(p.name for p in (models / "loras").iterdir()) == before_save
-            # Added to Drive: linked on refresh. Removed from Drive: its link goes.
-            (models / "loras/second.safetensors").write_bytes(b"second lora")
-            assert runtime.drive.sync_models(direct) == 1 and (runtime.paths.BASE / "models/loras/second.safetensors").is_symlink()
-            (models / "loras/style.safetensors").unlink()
-            time.sleep(1.5)  # The view remembers a file's existence for a second.
-            assert runtime.drive.sync_models(direct) == 0 and not os.path.lexists(link)
+            print("PASS: a model a node uses is copied from Drive to the runtime as the application user's")
+
+            # The application user swaps a folder for a link to a root-only place: root creates nothing there.
+            target_dir = root / "root-only"
+            target_dir.mkdir(mode=0o700)
+            subprocess.run(runtime.commands.app_command(["sh", "-c", f"rm -rf {runtime.paths.BASE / 'models/upscale_models'}"
+                                                         f" && ln -s {target_dir} {runtime.paths.BASE / 'models/upscale_models'}"]), check=True)
+            (models / "upscale_models").mkdir()
+            (models / "upscale_models/x.pth").write_bytes(b"upscaler")
+            try:
+                fetcher.ensure_local("upscale_models/x.pth")
+            except runtime.ledger.Failure:
+                pass
+            assert not list(target_dir.iterdir()), "root wrote through a link the application user planted"
+            # A link planted among the runtime's models is not copied to Drive, nor what it points at.
+            subprocess.run(runtime.commands.app_command(["ln", "-s", str(personal), str(runtime.paths.BASE / "models/loras/leak.safetensors")]), check=True)
+            runtime.drive.save_new_cache_models(fetch, force=True)
+            assert not (models / "loras/leak.safetensors").exists()
+            print("PASS: root never writes through, or copies to Drive, a link the application user planted")
+
+            # The helper's socket: ComfyUI may only ask for fetches, root for anything.
+            import threading
+            threading.Thread(target=runtime.helper.serve, args=(fetch,), daemon=True).start()
+            for _ in range(50):
+                if runtime.helper.socket_path().exists():
+                    break
+                time.sleep(0.1)
+            ask = ("import json, socket, sys\n"
+                   "s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode() + b'\\n')\n"
+                   "print(s.makefile().readline().strip() or 'closed')")
+            refused = as_app(ask, runtime.helper.socket_path(), json.dumps({"op": "folders"}))
+            assert refused.stdout.strip() == "closed", refused
+            (models / "vae").mkdir(exist_ok=True)
+            (models / "vae/v.safetensors").write_bytes(b"vae")
+            answered = as_app(ask, runtime.helper.socket_path(), json.dumps({"op": "fetch", "key": "vae/v.safetensors"}))
+            assert json.loads(answered.stdout)["result"] == "ok", answered
+            assert (runtime.paths.BASE / "models/vae/v.safetensors").read_bytes() == b"vae"
+            assert "loras" in runtime.helper.first_answer({"op": "folders"})["folders"]
+            print("PASS: the model helper lets ComfyUI ask only for fetches")
+
             # ComfyUI's own files arriving after an update do not write through a link into the view.
             subprocess.run(runtime.commands.app_command(["sh", "-c", f"rm {repo / 'models'} && mkdir -p {repo / 'models/loras'}"
                                                 f" && printf shipped > {repo / 'models/loras/second.safetensors'}"]), check=True)
-            runtime.app_tree.app_action("prepare")
+            (models / "loras/second.safetensors").write_bytes(b"second lora")
+            runtime.app_tree.app_action("prepare", runtime.paths.DRIVE_MODELS)
             assert (models / "loras/second.safetensors").read_bytes() == b"second lora" and (repo / "models").is_symlink()
-            print("PASS: links follow what is on Drive and are never saved or written through")
+            print("PASS: nothing is written through the view")
 
         finally:
             # Whatever happened above: the temporary folder is deleted next, and not through a mounted view.

@@ -2,19 +2,22 @@
 
 import json
 import threading
+import time
 
-from . import drive, filesystem, paths, service
+from . import drive, fetching, filesystem, paths, service
 from .messages import t
 
 
 STOP_PATH = "/_colab/stop"
 STOP_SCRIPT_PATH = "/_colab/stop.js"
+OUTPUTS_PATH = "/_colab/outputs"  # Served by page_tools; with .zip, the outputs themselves.
 # Where the GitHub mark in the stop dialog leads. Empty: no mark.
 REPOSITORY_URL = "https://github.com/NeviumX/ComfyUI-instance-on-colab"
 # Added to the ComfyUI page by the proxy: a small button in the tab row, and the dialog it opens.
 STOP_SCRIPT = r"""(() => {
   if (window.top !== window || document.getElementById("colab-stop-button")) return;
   const text = __TEXTS__;
+  __ANCHOR_POPUP__
   const style = document.createElement("style");
   style.textContent = `
     #colab-stop-button { position: fixed; top: 7px; right: 56px; z-index: 1000; font: 12px/1 system-ui, sans-serif;
@@ -53,6 +56,7 @@ STOP_SCRIPT = r"""(() => {
   add(dialog, "p", text.explain);
   const status = add(dialog, "p", "", "colab-stop-status");
   const actions = add(dialog, "div", "", "colab-stop-actions");
+  const zip = add(actions, "button", text.zip);
   const remove = add(actions, "button", text.delete, "colab-stop-danger");
   const disconnect = add(actions, "button", text.disconnect);
   const cancel = add(actions, "button", text.cancel, "colab-stop-quiet");
@@ -83,7 +87,7 @@ STOP_SCRIPT = r"""(() => {
   let busy = false;
   const lock = (locked) => {
     busy = locked;
-    for (const choice of [remove, disconnect, cancel]) choice.disabled = locked;
+    for (const choice of [zip, remove, disconnect, cancel]) choice.disabled = locked;
   };
   const ask = async (deleteRuntime) => {
     lock(true);
@@ -120,15 +124,44 @@ STOP_SCRIPT = r"""(() => {
       }
     }, 3000);
   };
+  // The outputs as one ZIP, received as a download of the browser; their number and size are said first.
+  zip.addEventListener("click", async () => {
+    status.textContent = text.zipChecking;
+    let summary;
+    try {
+      const answer = await fetch("__OUTPUTS_PATH__", {cache: "no-store"});
+      if (!answer.ok) throw new Error(answer.status);
+      summary = await answer.json();
+    } catch (error) {
+      status.textContent = text.zipFailed;
+      return;
+    }
+    if (!summary.files) {
+      status.textContent = text.zipEmpty;
+      return;
+    }
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let size = summary.bytes, unit = 0;
+    while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
+    const link = document.createElement("a");
+    link.href = "__OUTPUTS_PATH__.zip";
+    link.download = "";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    status.textContent = text.zipStarted.replace("{files}", summary.files).replace("{size}", (unit ? size.toFixed(1) : size) + " " + units[unit]);
+  });
   remove.addEventListener("click", () => ask(true));
   disconnect.addEventListener("click", () => ask(false));
   cancel.addEventListener("click", () => dialog.close());
   dialog.addEventListener("cancel", (event) => { if (busy) event.preventDefault(); });
   // Keys pressed in the dialog are not ComfyUI shortcuts.
   dialog.addEventListener("keydown", (event) => event.stopPropagation());
+  // While a request is on its way, a click outside does not close it, as with Esc.
+  const open = anchorPopup(dialog, button, () => !busy);
   button.addEventListener("click", () => {
     if (!busy) status.textContent = "";
-    dialog.showModal();
+    open();
   });
   const mount = () => {
     document.head.appendChild(style);
@@ -140,19 +173,26 @@ STOP_SCRIPT = r"""(() => {
 
 
 def with_stop_button(page):
-    """The ComfyUI page with the script that adds the stop button (unchanged if it has no head)."""
+    """The ComfyUI page with the scripts that add the stop and Models buttons and the notices
+    (unchanged if it has no head)."""
+    from . import page_tools
     position = page.lower().rfind(b"</head>")
-    tag = b'<script defer src="' + STOP_SCRIPT_PATH.encode() + b'"></script>'
-    return page if position < 0 else page[:position] + tag + page[position:]
+    tags = b"".join(b'<script defer src="' + path.encode() + b'"></script>'
+                    for path in (STOP_SCRIPT_PATH, page_tools.MODELS_SCRIPT_PATH, page_tools.NOTICES_SCRIPT_PATH))
+    return page if position < 0 else page[:position] + tags + page[position:]
 
 
 def stop_button_script():
     texts = {"stop": t("menu.stop"), "title": t("menu.title"), "explain": t("menu.explain"), "delete": t("menu.delete"),
              "disconnect": t("menu.disconnect"), "cancel": t("menu.cancel"), "working": t("menu.working"),
              "stopped": t("menu.stopped"), "deleted": t("menu.deleted"), "failed": t("menu.failed"), "slow": t("menu.slow"),
-             "repository": t("menu.repository")}
+             "repository": t("menu.repository"), "zip": t("menu.zip"), "zipChecking": t("menu.zip_checking"),
+             "zipFailed": t("menu.zip_failed"), "zipEmpty": t("menu.zip_empty"), "zipStarted": t("menu.zip_started")}
+    from . import page_tools
     repository = REPOSITORY_URL if REPOSITORY_URL.startswith("https://") else ""
-    return (STOP_SCRIPT.replace("__TEXTS__", json.dumps(texts)).replace("__STOP_PATH__", STOP_PATH)
+    return (STOP_SCRIPT.replace("__TEXTS__", json.dumps(texts)).replace("__ANCHOR_POPUP__", page_tools.ANCHOR_POPUP)
+            .replace("__STOP_PATH__", STOP_PATH)
+            .replace("__OUTPUTS_PATH__", OUTPUTS_PATH)
             .replace('"__REPOSITORY__"', json.dumps(repository)))
 
 
@@ -207,7 +247,12 @@ def follow_stop_requests(config):
     STOP_WATCH[:] = [cancelled]
 
     def watch():
+        handed_over = time.monotonic()
         while not cancelled.wait(STOP_WATCH_SECONDS):
             if carry_out_stop_request(config):
                 return
+            # The Drive API token lasts an hour, and only this process holds the credentials for a new one.
+            if config.get("drive_api") and time.monotonic() - handed_over >= fetching.DRIVE_TOKEN_SECONDS:
+                handed_over = time.monotonic()
+                fetching.hand_over_drive_token()
     threading.Thread(target=watch, daemon=True).start()

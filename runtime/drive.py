@@ -85,24 +85,19 @@ def hide_drive_models():
             pass
 
 
-def link_models(config):
-    """With the view in place nothing is copied: ComfyUI's models folder gets a link to each
-    of Drive's files, next to the models downloaded on this runtime."""
-    show_drive_models(config)
-    linked = int(app_tree.app_action("link-models", paths.DRIVE_MODELS) or 0)
-    print(t("models.linked", linked=linked))
-    return linked
-
-
 def sync_models(config):
-    """Drive is authoritative; refresh the private runtime's working copy."""
-    if config.get("model_access") == "direct":
-        return link_models(config)
+    """Bring the runtime up to date with Drive's models folder. With model_access "fetch" ComfyUI
+    lists Drive's models through the view and the model helper fetches one when a node uses it,
+    so only the view is needed. With "copy" every model is copied to the runtime: Drive is authoritative."""
+    if config.get("model_access") == "fetch":
+        show_drive_models(config)
+        print(t("models.listed_from_drive"))
+        return 0
     source = drive_root(config) / "models"
     source.mkdir(exist_ok=True)
     copied = 0
-    origin_file = paths.PRIVATE / "model-origins.json"
-    origins = set(json.loads(origin_file.read_text())) if origin_file.exists() else set()
+    from . import ledger
+    origins = ledger.kept_on_runtime()
     for file in filesystem.regular_files(source):
         relative = filesystem.safe_relative(file.relative_to(source).as_posix())
         origins.add(relative)
@@ -115,27 +110,29 @@ def sync_models(config):
         with file.open("rb") as stream:
             app_tree.app_action("put", "models/" + relative, st.st_mtime_ns, stdin=stream)
         copied += 1
-    filesystem.private_write(origin_file, json.dumps(sorted(origins)))
+    with ledger.locked(paths.PRIVATE / "model-origins.lock"):
+        filesystem.private_write(paths.PRIVATE / "model-origins.json", json.dumps(sorted(origins | ledger.kept_on_runtime())))
     print(t("models.synced", copied=copied))
     return copied
 
 
-def save_new_cache_models(config, force=False):
-    # Preserve Manager downloads without overwriting manually updated Drive files.
-    destination = drive_root(config) / "models"
-    destination.mkdir(exist_ok=True)
-    origin_file = paths.PRIVATE / "model-origins.json"
-    origins = set(json.loads(origin_file.read_text())) if origin_file.exists() else set()
-    for file in filesystem.regular_files(paths.BASE / "models"):
-        relative = file.relative_to(paths.BASE / "models").as_posix()
-        if relative in origins:
-            continue
-        st = file.stat()
-        if not force and time.time() - st.st_mtime < 30:
-            continue
-        target = filesystem.contained_path(destination, relative)
-        if not target.exists():
+SETTLE_SECONDS = 30  # A model unchanged this long is taken as fully written.
+
+
+def save_new_cache_models(config, force=False, settled=None, report=None):
+    """Copy to Drive the models that appeared on the runtime (Manager's downloads, say), without
+    overwriting a file Drive has. Once copied a model is not sent again, so one deleted on Drive
+    stays deleted. settled(key, stat) says whether a model is fully written; report(key) gives
+    the progress report of its copy. Returns the models copied."""
+    from . import fetching, ledger
+    if settled is None:
+        def settled(key, st):
+            return force or time.time() - st.st_mtime >= SETTLE_SECONDS
+    copied = []
+    with ledger.locked(paths.PRIVATE / "model-backup.lock"):
+        for key, size in fetching.new_runtime_models(config, settled):
             # No more than the size root saw: the file is the application user's to change.
-            app_tree.receive_file(target, "models/" + relative, (st.st_atime_ns, st.st_mtime_ns), limit=st.st_size)
-        origins.add(relative)
-    filesystem.private_write(origin_file, json.dumps(sorted(origins)))
+            if fetching.copy_to_drive(config, key, size, report(key) if report else None):
+                copied.append(key)
+            ledger.keep_on_runtime(key)
+    return copied

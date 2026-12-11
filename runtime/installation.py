@@ -11,16 +11,77 @@ from . import app_tree, cloudflare, commands, dependencies, drive, environment, 
 from .messages import t
 
 
-def setup(*, root_name="ComfyUI-Colab", comfy_ref="v0.39.0",
-          checkpoint_seconds=120, apt_packages=(), restore=True, model_access="direct",
-          sage_attention=True, fp16_accumulation=False):
+COMFY_REPOSITORY = "https://github.com/Comfy-Org/ComfyUI.git"
+# Arguments the notebook gives ComfyUI itself: the proxy, the folders and the saving depend on them.
+RESERVED_ARGUMENTS = ("--listen", "--port", "--base-directory", "--user-directory", "--input-directory",
+                      "--output-directory", "--temp-directory", "--extra-model-paths-config", "--database-url")
+
+
+def latest_release():
+    """The newest release tag of ComfyUI (vX.Y.Z), from the repository's tags."""
+    found = subprocess.run(["git", "ls-remote", "--tags", "--refs", COMFY_REPOSITORY, "v*"],
+                           capture_output=True, text=True, timeout=60)
+    releases = [tuple(map(int, tag.groups())) for tag in
+                (re.search(r"refs/tags/v(\d+)\.(\d+)\.(\d+)$", line) for line in found.stdout.splitlines()) if tag]
+    if found.returncode or not releases:
+        raise RuntimeError(t("setup.no_release"))
+    return "v" + ".".join(map(str, max(releases)))
+
+
+def checked_ref(ref):
+    """A version of ComfyUI to check out; "latest" is the newest release."""
+    ref = (ref or "").strip()
+    if ref == "latest":
+        ref = latest_release()
+        print(t("setup.latest_release", ref=ref))
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", ref) or ref.startswith("-"):
+        raise ValueError(t("setup.invalid_ref"))
+    return ref
+
+
+def checked_extra_arguments(text):
+    """COMFY_EXTRA_ARGS as a list of arguments, refusing those the notebook sets itself."""
+    import shlex
+    try:
+        arguments = shlex.split(text or "")
+    except ValueError:
+        raise ValueError(t("setup.invalid_extra_args")) from None
+    for argument in arguments:
+        if "\x00" in argument or argument.split("=", 1)[0] in RESERVED_ARGUMENTS:
+            raise ValueError(t("setup.reserved_extra_arg", argument=argument[:80]))
+    return arguments
+
+
+def model_view(config):
+    """The view of Drive's models ComfyUI lists, or "" where setup copies them instead."""
+    return str(paths.DRIVE_MODELS) if config.get("model_access") == "fetch" else ""
+
+
+def sign_in_for_drive_api():
+    """Let this kernel read Drive through the Drive API, which fetches large models faster than the mount."""
+    try:
+        from google.colab import auth
+        auth.authenticate_user()
+    except Exception as failure:
+        print(t("setup.drive_api_unavailable"), failure)
+        return False
+    print(t("setup.drive_api_ready"))
+    return True
+
+
+def setup(*, root_name="ComfyUI-Colab", comfy_ref="latest",
+          checkpoint_seconds=120, apt_packages=(), restore=True, model_access="fetch", model_source="drive",
+          drive_api=True, sage_attention=True, extra_args=""):
     if sys.platform != "linux" or not Path("/content").exists() or os.geteuid() != 0:
         raise RuntimeError(t("setup.not_colab"))
     if paths.CONFIG.exists():
         raise RuntimeError(t("setup.already_done"))
     filesystem.safe_relative(root_name)
-    if not re.fullmatch(r"[A-Za-z0-9._/-]+", comfy_ref) or comfy_ref.startswith("-"):
-        raise ValueError(t("setup.invalid_ref"))
+    if model_access not in ("fetch", "copy"):
+        raise ValueError(t("setup.invalid_model_access"))
+    if model_source not in ("drive", "url"):
+        raise ValueError(t("setup.invalid_model_source"))
+    arguments = checked_extra_arguments(extra_args)
     if checkpoint_seconds < 60:
         raise ValueError(t("setup.interval_too_short"))
     if any(not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", p) for p in apt_packages):
@@ -32,13 +93,12 @@ def setup(*, root_name="ComfyUI-Colab", comfy_ref="v0.39.0",
     paths.PRIVATE.mkdir(mode=0o700, exist_ok=True)
     paths.PRIVATE.chmod(0o700)
     dependencies.apt_install(["git", "ffmpeg", "libgl1", "libglib2.0-0", *apt_packages])
+    comfy_ref = checked_ref(comfy_ref)
     drive.mount_drive()
-    if model_access not in ("direct", "copy"):
-        raise ValueError(t("setup.invalid_model_access"))
     config = {"drive_folder": root_name,
               "python": f"{sys.version_info.major}.{sys.version_info.minor}",
-              "checkpoint_seconds": checkpoint_seconds, "model_access": model_access,
-              "fp16_accumulation": bool(fp16_accumulation)}
+              "checkpoint_seconds": checkpoint_seconds, "model_access": model_access, "model_source": model_source,
+              "drive_api": bool(drive_api) and sign_in_for_drive_api(), "extra_args": arguments}
     storage = drive.drive_root(config)
     for directory in (storage, storage / "environment", *(storage / "models" / name for name in paths.MODEL_FOLDERS)):
         directory.mkdir(parents=True, exist_ok=True)
@@ -50,7 +110,11 @@ def setup(*, root_name="ComfyUI-Colab", comfy_ref="v0.39.0",
     envdir = paths.BASE / "environment"
     commands.ensure_app_user()
     app_tree.create_app_tree()
-    if model_access == "direct":
+    if paths.SHARED.is_symlink():
+        raise RuntimeError(t("drive.private_symlink"))
+    paths.SHARED.mkdir(mode=0o755, exist_ok=True)
+    paths.SHARED.chmod(0o755)
+    if model_access == "fetch":
         drive.show_drive_models(config)  # Before the long steps: if it cannot be done, that is known at once.
     pointer_path = storage / "environment/latest.json"
     if pointer_path.exists() and not restore:
@@ -67,11 +131,11 @@ def setup(*, root_name="ComfyUI-Colab", comfy_ref="v0.39.0",
         print(t("setup.restored_nodes"), ", ".join(nodes) if nodes else t("common.none"))
     repo = envdir / "ComfyUI"
     if not repo.exists():
-        commands.run(["git", "clone", "https://github.com/Comfy-Org/ComfyUI.git", repo], app=True)
+        commands.run(["git", "clone", COMFY_REPOSITORY, repo], app=True)
         commands.run(["git", "checkout", comfy_ref], app=True, cwd=repo)
     if not (repo / "main.py").exists():
         raise RuntimeError(t("setup.source_incomplete"))
-    app_tree.app_action("prepare")
+    app_tree.app_action("prepare", model_view(config))
     previous_meta = (json.loads(app_tree.app_action("get", "environment/runtime.json"))
                      if (envdir / "runtime.json").exists() else {})
     # The saved list is a file the application user could rewrite, and apt runs as root:
@@ -131,8 +195,7 @@ def update_comfyui(config, ref):
     version is installed and consistent; an update that fails is undone."""
     if (paths.PRIVATE / "processes.json").exists():
         raise RuntimeError(t("update.running"))
-    if not re.fullmatch(r"[A-Za-z0-9._/-]+", ref) or ref.startswith("-"):
-        raise ValueError(t("setup.invalid_ref"))
+    ref = checked_ref(ref)
     drive.drive_root(config)  # The result is saved at the end: find out now if Drive is gone.
     repo = paths.BASE / "environment/ComfyUI"
     py = paths.BASE / ".venv/bin/python"
@@ -152,7 +215,7 @@ def update_comfyui(config, ref):
 
     def switch(target):
         git("checkout", "--force", "--detach", target)
-        app_tree.app_action("prepare")  # The checkout puts back the models folder ComfyUI ships.
+        app_tree.app_action("prepare", model_view(config))  # The checkout puts back the models folder ComfyUI ships.
 
     def package_names(listing):
         return {re.split(r"==| @ ", line)[0] for line in listing.splitlines() if dependencies.LOCK_LINE.fullmatch(line)}

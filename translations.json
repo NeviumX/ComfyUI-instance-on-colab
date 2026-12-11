@@ -25,10 +25,6 @@
         "JP": "0. 更新確認",
         "EN": "0. Check for updates"
       },
-      "use_latest": {
-        "JP": "ComfyUIの最新リリースを確認します。ONにすると、1の `COMFY_REF` の代わりに最新版を使います。",
-        "EN": "Checks the latest release of ComfyUI. Turn this on to use it instead of `COMFY_REF` in cell 1. "
-      },
       "failed": {
         "JP": "最新リリースを取得できませんでした。しばらくしてから実行し直してください。",
         "EN": "Could not get the latest release. Try again in a while."
@@ -37,13 +33,9 @@
         "JP": "ComfyUIの最新リリース:",
         "EN": "Latest ComfyUI release:"
       },
-      "using": {
-        "JP": "COMFY_REFを最新リリースにしました。続けて1を実行してください。",
-        "EN": "COMFY_REF is set to the latest release. Run cell 1 next."
-      },
-      "not_using": {
-        "JP": "COMFY_REFは1の入力値を使います。最新リリースを使う場合は、USE_LATEST_COMFYUIをONにして実行してください。",
-        "EN": "COMFY_REF keeps the value entered in cell 1. To use the latest release, check USE_LATEST_COMFYUI and run the cell."
+      "note": {
+        "JP": "ComfyUIの最新のリリースを表示します。1の `COMFY_REF` が `latest` なら、3でこの版を使います。",
+        "EN": "Shows the latest release of ComfyUI. With `COMFY_REF` set to `latest` in cell 1, cell 3 uses this version."
       }
     },
     "settings": {
@@ -56,8 +48,8 @@
         "EN": "Folder on Google Drive (relative to My Drive). Do not use the same folder from several runtimes at once."
       },
       "comfy_ref": {
-        "JP": "ComfyUIのバージョン（リリースタグ）。新しい環境を作るときと、11で更新するときに使われます。",
-        "EN": "ComfyUI version (release tag). Used when a new environment is created and when you update with cell 11."
+        "JP": "ComfyUIのバージョン。`latest` は最新のリリースで、`v0.3.60` のようなタグも指定できます。新しい環境を作るときと、11で更新するときに使います。",
+        "EN": "ComfyUI version. `latest` is the newest release; a tag such as `v0.3.60` also works. Used when a new environment is created and when you update with cell 11."
       },
       "checkpoint_seconds": {
         "JP": "環境を自動保存する間隔（秒、60以上）。",
@@ -72,16 +64,28 @@
         "EN": "Extra OS packages you need (space separated, optional)."
       },
       "model_access": {
-        "JP": "Googleドライブのモデルの使い方。`direct`: コピーせずに直接読み込みます。各モデルは最初に使うときに読み込まれ、初回は時間がかかります。`copy`: セットアップ時にすべてColabへコピーします。モデル全体の空き容量が必要です。",
-        "EN": "How the models on Google Drive are used. `direct`: read in place without copying (each model is fetched the first time it is used, so its first load takes longer). `copy`: all of them are copied to Colab during setup (needs free space for all models)."
+        "JP": "Googleドライブのモデルの使い方。`fetch`: モデルを一覧に表示し、ノードで使うときにランタイムへ取得します。`copy`: セットアップ時にすべてColabへコピーします。モデル全体の空き容量が必要です。",
+        "EN": "How the models on Google Drive are used. `fetch`: they are listed, and each is fetched to the runtime when a node uses it. `copy`: all of them are copied to Colab during setup, which needs free space for all models."
       },
       "sage_attention": {
         "JP": "SageAttentionを使います。（attentionの計算が速くなります。効果が出やすいのは動画モデルです）。セットアップ時にこのGPUで試し、使えない場合は標準のattentionで起動します。生成結果に不具合が出た場合はOFFにして、新しいランタイムで実行し直してください。",
         "EN": "Use SageAttention (faster attention; the gain shows mostly with video models). Setup tries it on this GPU and starts ComfyUI with the standard attention if it cannot be used. If your results come out wrong, turn it off and run again on a new runtime."
       },
-      "fp16_accumulation": {
-        "JP": "`--fast fp16_accumulation` を使う（fp16の行列演算が速くなり、モデルをfp16で動かすことを優先します）。ComfyUIが品質の下がる可能性のある実験的な機能としているため、既定はOFFです。生成結果に不具合が出た場合はOFFにして、新しいランタイムで実行し直してください。",
-        "EN": "Use `--fast fp16_accumulation` (faster fp16 matrix multiplication, and models are run in fp16 where they can be). Off by default because ComfyUI calls it an experimental feature that may lower quality. If your results come out wrong, turn it off and run again on a new runtime."
+      "model_source": {
+        "JP": "`fetch` でモデルを取得する元。`drive`: Googleドライブから取得し、できなければ台帳のURLから取得します。`url`: 台帳のURLを先に使います。",
+        "EN": "Where `fetch` gets a model from. `drive`: Google Drive first, then the URL in the ledger. `url`: the URL in the ledger first."
+      },
+      "drive_api": {
+        "JP": "Drive APIでGoogleドライブの大きなモデルを並列に取得します。3でGoogleの画面がもう一度表示されたら許可してください。",
+        "EN": "Fetch large models on Google Drive in parallel through the Drive API. Allow it when cell 3 shows a Google dialog again."
+      },
+      "extra_args": {
+        "JP": "ComfyUIに追加する起動オプション。例: `--fast fp16_accumulation`。生成結果に不具合が出た場合は空にして、新しいランタイムで実行し直してください。",
+        "EN": "Extra command line options for ComfyUI, for example `--fast fp16_accumulation`. If your results come out wrong, clear it and run again on a new runtime."
+      },
+      "download_tokens": {
+        "JP": "認証が必要なモデルを4やComfyUIの画面の **モデル** ボタンから取得する場合にONにします。Colabのシークレット（鍵アイコン）に `HF_TOKEN` や `CIVITAI_TOKEN` を登録しておきます。",
+        "EN": "Turn this on to download models that need authentication with cell 4 or the **Models** button on the ComfyUI page. Register `HF_TOKEN` or `CIVITAI_TOKEN` in Colab Secrets (the key icon) first."
       }
     },
     "unpack": {
@@ -115,8 +119,12 @@
         "Googleドライブの `ComfyUI-Colab/models/` に、種類別のフォルダー（`checkpoints`・`diffusion_models`・`text_encoders`・`vae`・`loras`・`controlnet` など）があります。",
         "",
         "- **手動で置く:** Googleドライブの該当フォルダーへアップロードし、5を実行します。",
-        "- **URLから取得する:** 4にURLを貼り付けて実行します。Googleドライブへ保存し、そのまま使えます。`RUNTIME_ONLY` をONにすると、Googleドライブへ保存せず、このランタイムだけで使います。",
-        "- Googleドライブのモデルは使うときに読み込まれるため、各モデルの初回の読み込みには時間がかかります。セットアップ時にまとめてColabへコピーしておく場合は、1の `MODEL_ACCESS` を `copy` にします。"
+        "- **URLから取得する:** 4にURLを貼り付けて実行するか、ComfyUIの画面上部の **モデル** ボタンを使います。保存する場所は次の3つから選べます。",
+        "  - `drive`: ランタイムとGoogleドライブに保存します。",
+        "  - `ledger`: ランタイムに保存し、URLを台帳 `model-sources.json` に記録します。Googleドライブの容量を使いません。",
+        "  - `runtime`: このランタイムだけで使います。",
+        "- 台帳のモデルとGoogleドライブのモデルは一覧に表示され、ノードで使うときにランタイムへ取得されます。取得の様子は画面の右下に表示されます。セットアップ時にまとめてColabへコピーしておく場合は、1の `MODEL_ACCESS` を `copy` にします。",
+        "- ComfyUI-Managerなどでランタイムに追加したモデルは、自動でGoogleドライブへコピーされます。"
       ],
       "EN": [
         "## Models",
@@ -124,8 +132,12 @@
         "`ComfyUI-Colab/models/` on Google Drive has a folder for each type (`checkpoints`, `diffusion_models`, `text_encoders`, `vae`, `loras`, `controlnet` and so on).",
         "",
         "- **Upload by hand:** upload into the matching folder on Google Drive, then run cell 5.",
-        "- **Download from a URL:** paste the URL into cell 4 and run it. The model is saved to Google Drive and can be used right away. With `RUNTIME_ONLY` checked it is not saved to Google Drive and is used on this runtime only.",
-        "- Models on Google Drive are fetched when they are used, so the first load of each one takes longer. To copy them all to Colab during setup instead, set `MODEL_ACCESS` to `copy` in cell 1."
+        "- **Download from a URL:** paste the URL into cell 4 and run it, or use the **Models** button at the top of the ComfyUI page. You choose where it is saved:",
+        "  - `drive`: on the runtime and on Google Drive.",
+        "  - `ledger`: on the runtime, with its URL recorded in the ledger `model-sources.json`. It uses no Google Drive space.",
+        "  - `runtime`: on this runtime only.",
+        "- Models in the ledger and on Google Drive are listed, and each is fetched to the runtime when a node uses it. The bottom right of the page shows how that goes. To copy them all to Colab during setup instead, set `MODEL_ACCESS` to `copy` in cell 1.",
+        "- Models added on the runtime, by ComfyUI-Manager for example, are copied to Google Drive automatically."
       ]
     },
     "download": {
@@ -145,21 +157,13 @@
         "JP": "保存名（空欄なら配布元のファイル名）。",
         "EN": "File name (leave empty to keep the name from the site)."
       },
-      "sha256": {
-        "JP": "配布元が示すSHA256（任意。指定すると照合します）。",
-        "EN": "SHA256 published by the site (optional; verified when given)."
-      },
-      "token": {
-        "JP": "認証が必要なモデル: Colabのシークレット（鍵アイコン）に `HF_TOKEN` または `CIVITAI_TOKEN` を登録してONにします。",
-        "EN": "Models that need authentication: register `HF_TOKEN` or `CIVITAI_TOKEN` in Colab Secrets (the key icon) and turn this on."
-      },
       "skipped": {
         "JP": "取得する場合は、URLを入力しDOWNLOAD_NOWをONにして実行してください。",
         "EN": "To download, enter a URL, check DOWNLOAD_NOW and run the cell."
       },
-      "runtime_only": {
-        "JP": "Googleドライブへ保存せず、このランタイムだけで使う。ランタイムを削除すると消えます。",
-        "EN": "Use it on this runtime only, without saving it to Google Drive. It is gone when the runtime is deleted."
+      "where": {
+        "JP": "保存する場所。`drive`: ランタイムとGoogleドライブに保存し、台帳に記録します。`ledger`: ランタイムに保存して台帳に記録します。Googleドライブの容量を使わず、次回は必要なときに元のURLから取得します。`runtime`: このランタイムだけで使います。",
+        "EN": "Where to save it. `drive`: on the runtime and Google Drive, recorded in the ledger. `ledger`: on the runtime, recorded in the ledger; it uses no Google Drive space and is fetched from its URL when needed next time. `runtime`: on this runtime only."
       }
     },
     "refresh": {
@@ -168,8 +172,8 @@
         "EN": "5. Load models you uploaded to Google Drive"
       },
       "done": {
-        "JP": "接続中の場合はComfyUIの画面を再読み込みしてください。同名のモデルを置き換えた場合は、10で停止（FLUSH_AND_UNMOUNTはOFF）してから6-1〜6-3のいずれかを実行します。",
-        "EN": "If you are connected, reload the ComfyUI page. If you replaced a model that has the same name, stop with cell 10 (FLUSH_AND_UNMOUNT off) and run one of cells 6-1 to 6-3 again."
+        "JP": "接続中の場合はComfyUIの画面でRキーを押すと一覧に出ます。同名のモデルを置き換えた場合は、10で停止（FLUSH_AND_UNMOUNTはOFF）してから6-1～6-3のいずれかを実行します。",
+        "EN": "If you are connected, press R on the ComfyUI page to see them in the lists. If you replaced a model that has the same name, stop with cell 10 (FLUSH_AND_UNMOUNT off) and run one of cells 6-1 to 6-3 again."
       },
       "skipped": {
         "JP": "Googleドライブへ手動でモデルを追加したときに、REFRESH_MODELSをONにして実行してください。",
@@ -188,7 +192,7 @@
         "- Desktopでは、接続の設定で **Auto-download outputs** をONにすると生成物がPCへ保存されます。ブラウザーで使った場合や取得し損ねた出力は、9でまとめて回収できます。",
         "- 起動したセルは、そのまま実行中になって待機します。ComfyUIの画面だけを操作していると、ノートブックが無操作として切断されることがあるためです。ほかのセルを使うときは■で止め、終わったら **6-4** で待機を再開します。",
         "- 画面が表示されない場合は、7の接続診断で止まっている箇所を確認できます。",
-        "- ComfyUIの画面上部の **停止** ボタンからも、環境を保存して接続を解除できます。そのままランタイムを削除することも選べます。"
+        "- ComfyUIの画面上部の **停止** ボタンからも、環境を保存して接続を解除できます。そのままランタイムを削除することも選べます。停止の画面からは生成物をZIPでダウンロードできます。"
       ],
       "EN": [
         "## Starting and connecting",
@@ -201,7 +205,7 @@
         "- In Desktop, turn on **Auto-download outputs** in the connection settings to save generated files to your PC. If you used a browser, or some outputs were missed, collect them with cell 9.",
         "- Once ComfyUI has started, its cell keeps running and waits, because if you only work on ComfyUI's page Colab may disconnect the notebook as idle. To use another cell, stop it with ■, then resume waiting with **6-4** when you are done.",
         "- If the UI does not appear, the connection diagnosis in cell 7 shows where it stops.",
-        "- The **Stop** button at the top of the ComfyUI page also saves the environment and disconnects. You can choose to delete the runtime as well."
+        "- The **Stop** button at the top of the ComfyUI page also saves the environment and disconnects. You can choose to delete the runtime as well, and download the outputs as a ZIP from its dialog."
       ]
     },
     "start_colab": {
@@ -513,17 +517,17 @@
         "JP": "Googleドライブからモデルを反映しました: {copied}ファイル",
         "EN": "Models copied from Google Drive: {copied} file(s)"
       },
-      "linked": {
-        "JP": "Googleドライブのモデルを直接参照します（新しく追加: {linked}件）。各モデルは最初に使うときに読み込まれるため、初回は時間がかかります。",
-        "EN": "Reading models directly from Google Drive (newly added: {linked}). Each model is fetched the first time it is used, so its first load takes longer."
-      },
       "view_place": {
         "JP": "{path} をモデルの参照用フォルダーとして使えません。",
         "EN": "{path} cannot be used as the folder for reading models."
       },
       "view_failed": {
-        "JP": "Googleドライブのモデルを直接読み込む準備ができませんでした（{reason}）。1の MODEL_ACCESS を copy にして3を実行し直すと、モデルをColabへコピーして使えます。",
-        "EN": "Could not prepare reading models directly from Google Drive ({reason}). Set MODEL_ACCESS to copy in cell 1 and run cell 3 again to copy the models to Colab and use them from there."
+        "JP": "Googleドライブのモデルを一覧に表示する準備ができませんでした: {reason}。1の MODEL_ACCESS を copy にして3を実行し直すと、モデルをColabへコピーして使えます。",
+        "EN": "Could not prepare listing Google Drive's models: {reason}. Set MODEL_ACCESS to copy in cell 1 and run cell 3 again to copy the models to Colab and use them from there."
+      },
+      "listed_from_drive": {
+        "JP": "GoogleドライブのモデルをComfyUIの一覧に表示します。ノードで使うときにランタイムへ取得します。追加したモデルは画面でRキーを押すと一覧に出ます。",
+        "EN": "Google Drive's models are listed in ComfyUI and fetched to the runtime when a node uses them. Press R on the page to list models added since."
       }
     },
     "environment": {
@@ -632,8 +636,8 @@
         "EN": "Setup complete. Models folder on Google Drive: MyDrive/"
       },
       "invalid_model_access": {
-        "JP": "MODEL_ACCESS は direct か copy を指定してください。",
-        "EN": "MODEL_ACCESS must be direct or copy."
+        "JP": "MODEL_ACCESS は fetch か copy を指定してください。",
+        "EN": "MODEL_ACCESS must be fetch or copy."
       },
       "sage_enabled": {
         "JP": "SageAttentionを使います。",
@@ -642,25 +646,37 @@
       "sage_unavailable": {
         "JP": "SageAttentionをこのランタイムで使えないため、標準のattentionで起動します。原因は上の出力を確認してください。",
         "EN": "SageAttention cannot be used on this runtime, so ComfyUI starts with the standard attention. See the output above for the cause."
+      },
+      "invalid_model_source": {
+        "JP": "MODEL_SOURCE は drive か url を指定してください。",
+        "EN": "MODEL_SOURCE must be drive or url."
+      },
+      "no_release": {
+        "JP": "ComfyUIのリリースを取得できませんでした。COMFY_REF に v0.3.60 のような版を指定してください。",
+        "EN": "Could not get the releases of ComfyUI. Set COMFY_REF to a version such as v0.3.60."
+      },
+      "latest_release": {
+        "JP": "ComfyUIの最新のリリース: {ref}",
+        "EN": "Latest ComfyUI release: {ref}"
+      },
+      "invalid_extra_args": {
+        "JP": "COMFY_EXTRA_ARGS を引数に分けられません。引用符の対応を確認してください。",
+        "EN": "COMFY_EXTRA_ARGS cannot be split into arguments. Check its quotes."
+      },
+      "reserved_extra_arg": {
+        "JP": "COMFY_EXTRA_ARGS では、このノートブックが設定する引数を指定できません: {argument}",
+        "EN": "COMFY_EXTRA_ARGS cannot hold an argument this notebook sets itself: {argument}"
+      },
+      "drive_api_ready": {
+        "JP": "Drive APIを使えます。Googleドライブの大きなモデルを並列に取得します。",
+        "EN": "The Drive API is ready: large models on Google Drive are fetched in parallel."
+      },
+      "drive_api_unavailable": {
+        "JP": "Drive APIを使えないため、Googleドライブのモデルはマウントからコピーします:",
+        "EN": "The Drive API cannot be used, so models are copied from the mounted Google Drive:"
       }
     },
     "download": {
-      "hf_repository": {
-        "JP": "Hugging FaceのリポジトリIDを author/repository 形式で指定してください。",
-        "EN": "Specify the Hugging Face repository ID as author/repository."
-      },
-      "hf_revision": {
-        "JP": "revisionを指定してください。",
-        "EN": "Specify a revision."
-      },
-      "civitai_version": {
-        "JP": "CivitaiのモデルバージョンIDを正の整数で指定してください。",
-        "EN": "Specify the Civitai model version ID as a positive integer."
-      },
-      "unknown_source": {
-        "JP": "ダウンロード元をHugging FaceまたはCivitaiから選択してください。",
-        "EN": "Choose Hugging Face or Civitai as the download source."
-      },
       "hf_url": {
         "JP": "Hugging Faceは、Files and versionsで開いたファイルのURL（…/blob/… または …/resolve/…）を指定してください。",
         "EN": "For Hugging Face, give the URL of a file opened under Files and versions (…/blob/… or …/resolve/…)."
@@ -674,8 +690,8 @@
         "EN": "Give a URL on https://huggingface.co/ or https://civitai.com/."
       },
       "filename_has_folder": {
-        "JP": "保存名にフォルダーを含めないでください。保存先はMODEL_FOLDERで指定します。",
-        "EN": "Do not include a folder in the file name. Set the destination with MODEL_FOLDER."
+        "JP": "保存名にフォルダーを含めないでください。保存先はフォルダーの欄で指定します。",
+        "EN": "Do not include a folder in the file name. Choose the folder separately."
       },
       "not_https": {
         "JP": "ダウンロード先には認証情報を含まないHTTPS URLが必要です。",
@@ -698,8 +714,8 @@
         "EN": "The download redirect has no destination."
       },
       "http_error": {
-        "JP": "モデル取得失敗（HTTP {status}）。利用条件・アクセス権・トークンを確認してください。",
-        "EN": "Model download failed (HTTP {status}). Check the terms of use, your access rights and the token."
+        "JP": "モデルを取得できませんでした。HTTP {status}。",
+        "EN": "The model download failed with HTTP {status}."
       },
       "not_a_model": {
         "JP": "モデルではなくHTML/JSONが返されました。ファイル指定を確認してください。",
@@ -713,37 +729,13 @@
         "JP": "リダイレクト回数が上限に達しました。",
         "EN": "Too many redirects."
       },
-      "host_not_allowed": {
-        "JP": "ダウンロード元はhuggingface.coまたはcivitai.comのみです。",
-        "EN": "Downloads are only allowed from huggingface.co or civitai.com."
-      },
-      "url_has_query": {
-        "JP": "元URLにクエリや接続鍵を含めないでください。入力フォームからURLを生成してください。",
-        "EN": "Do not include a query or access key in the source URL. Generate the URL from the input form."
-      },
-      "invalid_sha256": {
-        "JP": "SHA256は64桁の16進数で指定してください。",
-        "EN": "SHA256 must be 64 hexadecimal digits."
-      },
       "exists": {
-        "JP": "Googleドライブに同名モデルが存在します。別の保存名を指定してください。",
-        "EN": "A model with the same name already exists on Google Drive. Choose a different file name."
-      },
-      "sha256_mismatch": {
-        "JP": "モデルのSHA256が一致しません。確定ファイルとして保存しません。",
-        "EN": "The SHA256 of the model does not match. It is not saved."
+        "JP": "Googleドライブに同じ名前のモデルがあります。上書きはしません: {path}",
+        "EN": "Google Drive already has a model with the same name. It is not overwritten: {path}"
       },
       "no_filename": {
         "JP": "配布元からファイル名を取得できませんでした。保存名を指定してください。",
         "EN": "The site did not provide a file name. Specify one."
-      },
-      "exists_not_overwritten": {
-        "JP": "Googleドライブに同名モデルが存在します。上書きしません。別の保存名を指定してください。",
-        "EN": "A model with the same name already exists on Google Drive. It is not overwritten. Choose a different file name."
-      },
-      "saved": {
-        "JP": "Googleドライブへ保存し、Colabへ反映しました:",
-        "EN": "Saved to Google Drive and copied to Colab:"
       },
       "connection_failed": {
         "JP": "モデルのダウンロード通信に失敗しました。接続・アクセス権を確認してください。",
@@ -762,12 +754,48 @@
         "EN": "Downloading: {done:.0f} MB"
       },
       "saved_runtime": {
-        "JP": "このランタイムに保存しました（Googleドライブには保存されません）:",
-        "EN": "Saved on this runtime (not saved to Google Drive):"
+        "JP": "ランタイムだけに保存しました。台帳には記録せず、Googleドライブにも保存しません: {path} SHA256: {sha256}",
+        "EN": "Saved on the runtime only, neither recorded in the ledger nor saved to Google Drive: {path} SHA256: {sha256}"
       },
       "exists_runtime": {
-        "JP": "このランタイムに同じ名前のモデルがあります。別の保存名を指定してください。",
-        "EN": "This runtime already has a model with the same name. Choose a different file name."
+        "JP": "このランタイムに同じ名前のモデルがあります。上書きはしません: {path}",
+        "EN": "This runtime already has a model with the same name. It is not overwritten: {path}"
+      },
+      "bad_folder": {
+        "JP": "保存先のフォルダー名が正しくありません: {folder}",
+        "EN": "The folder name is not valid: {folder}"
+      },
+      "bad_filename": {
+        "JP": "保存名が正しくありません: {name}",
+        "EN": "The file name is not valid: {name}"
+      },
+      "hint_token": {
+        "JP": "認証が必要なモデルなら、ColabのシークレットにTOKENを登録して1の USE_DOWNLOAD_TOKENS をONにしてください: {token}",
+        "EN": "If the model needs authentication, add the Colab secret and turn on USE_DOWNLOAD_TOKENS in cell 1: {token}"
+      },
+      "no_space": {
+        "JP": "ランタイムのディスクの空きが足りません。必要 {need}、空き {free}。",
+        "EN": "Not enough free disk space on the runtime. Needed {need}, free {free}."
+      },
+      "copy_label": {
+        "JP": "Googleドライブへコピー",
+        "EN": "Copying to Google Drive"
+      },
+      "saved_ledger": {
+        "JP": "ランタイムに保存し、台帳に記録しました: {path} SHA256: {sha256}",
+        "EN": "Saved on the runtime and recorded in the ledger: {path} SHA256: {sha256}"
+      },
+      "saved_drive": {
+        "JP": "ランタイムとGoogleドライブに保存し、台帳に記録しました: {path} SHA256: {sha256}",
+        "EN": "Saved on the runtime and on Google Drive, and recorded in the ledger: {path} SHA256: {sha256}"
+      },
+      "saved_drive_later": {
+        "JP": "ランタイムに保存し、台帳に記録しました。Googleドライブへはバックグラウンドでコピーし、終わると画面の右下に表示します: {path} SHA256: {sha256}",
+        "EN": "Saved on the runtime and recorded in the ledger. It is copied to Google Drive in the background, and the bottom right of the page says when that is done: {path} SHA256: {sha256}"
+      },
+      "reload": {
+        "JP": "ComfyUIの画面でRキーを押すと、モデルの一覧に出ます。",
+        "EN": "Press R on the ComfyUI page to see it in the model lists."
       }
     },
     "proxy": {
@@ -966,6 +994,10 @@
       "keep_running": {
         "JP": "このセルはComfyUIを使っている間は実行したままにしてください。ノートブックの無操作による切断を防ぎます。ほかのセルを使うときは■で止め、終わったら6-4で待機を再開してください。",
         "EN": "Keep this cell running while you use ComfyUI. It keeps the notebook from being disconnected as idle. To use another cell, stop it with ■, then resume waiting with cell 6-4 when you are done."
+      },
+      "drive_api_unavailable": {
+        "JP": "Drive APIのトークンを取得できませんでした。Googleドライブのモデルはマウントからコピーします。",
+        "EN": "Could not get a Drive API token, so models are copied from the mounted Google Drive."
       }
     },
     "keep": {
@@ -1158,6 +1190,252 @@
       "repository": {
         "JP": "GitHubレポジトリを開く",
         "EN": "Open GitHub Repository"
+      },
+      "zip": {
+        "JP": "出力をZIPでダウンロード",
+        "EN": "Download the outputs as a ZIP"
+      },
+      "zip_checking": {
+        "JP": "出力を確認しています…",
+        "EN": "Checking the outputs…"
+      },
+      "zip_failed": {
+        "JP": "出力を確認できませんでした。",
+        "EN": "Could not check the outputs."
+      },
+      "zip_empty": {
+        "JP": "ダウンロードできる出力はまだありません。",
+        "EN": "There are no outputs to download yet."
+      },
+      "zip_started": {
+        "JP": "ZIPのダウンロードを始めました。{{files}}個のファイル、{{size}}です。大きいときは時間がかかります。",
+        "EN": "The ZIP download has started: {{files}} files, {{size}}. Large outputs take a while."
+      }
+    },
+    "ledger": {
+      "unsafe_place": {
+        "JP": "モデルの場所にリンクか、フォルダーではないものがあります: {place}",
+        "EN": "The place of the model has a link or something that is not a folder: {place}"
+      }
+    },
+    "fetch": {
+      "size_mismatch": {
+        "JP": "大きさが一致しません。",
+        "EN": "The size does not match."
+      },
+      "hash_mismatch": {
+        "JP": "SHA256が台帳と一致しません。",
+        "EN": "The SHA256 differs from the ledger."
+      },
+      "no_drive_token": {
+        "JP": "Drive APIの認証情報がありません。",
+        "EN": "No credentials for the Drive API."
+      },
+      "drive_not_found": {
+        "JP": "Drive APIでファイルが見つかりません。",
+        "EN": "The Drive API cannot find the file."
+      },
+      "range": {
+        "JP": "Drive APIが範囲を指定した読み込みに応じませんでした。",
+        "EN": "The Drive API did not answer a ranged read."
+      },
+      "no_space": {
+        "JP": "ランタイムのディスクの空きが足りないので、ランタイムには取得しません。必要 {need}、空き {free}。",
+        "EN": "Not enough free disk space on the runtime, so the model is not fetched there. Needed {need}, free {free}."
+      },
+      "no_source": {
+        "JP": "台帳に元のURLがありません。",
+        "EN": "The ledger has no original URL for it."
+      },
+      "direct": {
+        "JP": "{reason} Googleドライブから直接読み込みます。",
+        "EN": "{reason} Reading it from Google Drive directly."
+      },
+      "all_failed": {
+        "JP": "モデルを取得できませんでした: {name}。{reason}",
+        "EN": "Could not get the model {name}. {reason}"
+      }
+    },
+    "helper": {
+      "busy": {
+        "JP": "ほかのダウンロードが進んでいます。終わってからもう一度実行してください。",
+        "EN": "Another download is in progress. Try again when it is done."
+      },
+      "reload": {
+        "JP": "ComfyUIの画面でRキーを押すと、モデルの一覧に出ます。",
+        "EN": "Press R on the ComfyUI page to see it in the model lists."
+      },
+      "backed_up": {
+        "JP": "Googleドライブにもコピーしました: {name}",
+        "EN": "Also copied to Google Drive: {name}"
+      },
+      "backup_failed": {
+        "JP": "Googleドライブにコピーできませんでした: {name}",
+        "EN": "Could not copy it to Google Drive: {name}"
+      },
+      "drive_exists": {
+        "JP": "Googleドライブに同じ名前のファイルがあるので、コピーしませんでした: {name}",
+        "EN": "Google Drive has a file with the same name, so it was not copied: {name}"
+      }
+    },
+    "model_menu": {
+      "button": {
+        "JP": "モデル",
+        "EN": "Models"
+      },
+      "title": {
+        "JP": "モデルをダウンロード",
+        "EN": "Download a model"
+      },
+      "repository": {
+        "JP": "GitHubレポジトリを開く",
+        "EN": "Open GitHub Repository"
+      },
+      "explain": {
+        "JP": "Hugging Faceのファイルのページか、Civitaiのバージョンを選んだモデルのページのURLを貼り付けてください。",
+        "EN": "Paste the URL of a Hugging Face file page or of a Civitai model page with a version selected."
+      },
+      "folder": {
+        "JP": "保存先のフォルダー",
+        "EN": "Folder"
+      },
+      "url": {
+        "JP": "URL",
+        "EN": "URL"
+      },
+      "filename": {
+        "JP": "ファイル名。空のままならURLやサイトが示す名前を使います",
+        "EN": "File name. Leave it empty to use the name from the URL or the site"
+      },
+      "where": {
+        "JP": "保存する場所",
+        "EN": "Save to"
+      },
+      "where_runtime": {
+        "JP": "ランタイムのみ",
+        "EN": "The runtime only"
+      },
+      "where_ledger": {
+        "JP": "ランタイムと台帳に記録",
+        "EN": "The runtime, recorded in the ledger"
+      },
+      "where_drive": {
+        "JP": "ランタイムとGoogleドライブ",
+        "EN": "The runtime and Google Drive"
+      },
+      "start": {
+        "JP": "ダウンロード",
+        "EN": "Download"
+      },
+      "cancel_download": {
+        "JP": "中止",
+        "EN": "Cancel"
+      },
+      "close": {
+        "JP": "閉じる",
+        "EN": "Close"
+      },
+      "loading": {
+        "JP": "フォルダーの一覧を読み込んでいます…",
+        "EN": "Loading the folders…"
+      },
+      "load_failed": {
+        "JP": "フォルダーの一覧を読み込めませんでした。",
+        "EN": "Could not load the folders."
+      },
+      "need_url": {
+        "JP": "URLを入力してください。",
+        "EN": "Enter a URL."
+      },
+      "busy": {
+        "JP": "ほかのダウンロードが進んでいます。",
+        "EN": "Another download is in progress."
+      },
+      "failed_to_start": {
+        "JP": "ダウンロードを始められませんでした。",
+        "EN": "Could not start the download."
+      },
+      "downloading": {
+        "JP": "ダウンロード中",
+        "EN": "Downloading"
+      },
+      "copying": {
+        "JP": "Googleドライブへコピー中",
+        "EN": "Copying to Google Drive"
+      },
+      "failed": {
+        "JP": "失敗しました",
+        "EN": "Failed"
+      },
+      "cancelled": {
+        "JP": "中止しました。",
+        "EN": "Cancelled."
+      },
+      "ledger": {
+        "JP": "台帳のモデル",
+        "EN": "Models in the ledger"
+      },
+      "ledger_explain": {
+        "JP": "このノートブックでダウンロードしたモデルです。台帳から外すと、ランタイムにもGoogleドライブにも無いモデルは一覧に出なくなります。ファイルは消しません。",
+        "EN": "Models downloaded with this notebook. A model removed from the ledger no longer shows in the lists unless it is on the runtime or on Google Drive. No file is deleted."
+      },
+      "ledger_empty": {
+        "JP": "まだありません。",
+        "EN": "None yet."
+      },
+      "remove": {
+        "JP": "台帳から外す",
+        "EN": "Remove from the ledger"
+      },
+      "remove_failed": {
+        "JP": "台帳から外せませんでした。",
+        "EN": "Could not remove it from the ledger."
+      },
+      "helper_gone": {
+        "JP": "モデルの処理をするプロセスが動いていません。ノートブックの7でhelper.logを確認してください。",
+        "EN": "The process that handles models is not running. Check helper.log with cell 7 of the notebook."
+      }
+    },
+    "notices": {
+      "url": {
+        "JP": "元のURLからダウンロード中",
+        "EN": "Downloading from the original URL"
+      },
+      "drive_api": {
+        "JP": "Googleドライブから並列ダウンロード中",
+        "EN": "Downloading from Google Drive in parallel"
+      },
+      "drive_copy": {
+        "JP": "Googleドライブからコピー中",
+        "EN": "Copying from Google Drive"
+      },
+      "to_drive": {
+        "JP": "Googleドライブへコピー中",
+        "EN": "Copying to Google Drive"
+      },
+      "done": {
+        "JP": "ランタイムに用意しました",
+        "EN": "Ready on the runtime"
+      },
+      "fallback": {
+        "JP": "Googleドライブから直接読み込みます",
+        "EN": "Reading it from Google Drive directly"
+      },
+      "failed": {
+        "JP": "モデルを取得できませんでした",
+        "EN": "Could not get the model"
+      },
+      "cancelled": {
+        "JP": "取得を中止しました",
+        "EN": "Stopped getting the model"
+      },
+      "backed_up": {
+        "JP": "Googleドライブにコピーしました",
+        "EN": "Copied to Google Drive"
+      },
+      "backup_failed": {
+        "JP": "Googleドライブにコピーできませんでした",
+        "EN": "Could not copy it to Google Drive"
       }
     }
   }

@@ -15,6 +15,7 @@ from .messages import t
 
 APP_USER = "comfy"
 SETPRIV = "/usr/bin/setpriv"
+ENV = "/usr/bin/env"
 # Bounds on what root accepts from, and how long it waits for, commands run as that user.
 APP_TIMEOUT = 3600
 APP_OUTPUT_LIMIT = 16 * 1024 ** 2
@@ -59,6 +60,16 @@ def app_command(args):
     return [SETPRIV, "--reuid", APP_USER, "--regid", APP_USER, "--init-groups", "--no-new-privs", "--", *args]
 
 
+def app_launch(args, cwd):
+    """The command that runs args as the application user in cwd, and the folder root itself
+    starts it in. When privileges are dropped, root stays where it is and env moves to cwd
+    after setpriv: root would follow links that user planted in its own folders and could give
+    it, as its working folder, a place it cannot reach by itself."""
+    if cwd is None or not drops_privileges():
+        return app_command(args), cwd
+    return app_command([ENV, "--chdir", str(cwd), "--", *map(str, args)]), None
+
+
 # The folder this package is in. python -m finds the package in its working directory and puts
 # that directory first on the import path: the processes below start there, never in BASE.
 OWN_DIRECTORY = Path(__file__).resolve().parent.parent
@@ -83,7 +94,7 @@ def run(args, *, app=False, capture=False, cwd=None, timeout=None):
             rest = rest[2:]
         stage += "".join(" " + word for word in rest[:words])
     if app:
-        args = app_command(args)
+        args, cwd = app_launch(args, cwd)
     if not capture:
         print(t("command.running") + stage, flush=True)
     started = time.monotonic()

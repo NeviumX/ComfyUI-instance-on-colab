@@ -5,12 +5,12 @@ import asyncio
 from pathlib import Path
 import sys
 
-from . import app_tree, commands, diagnosis, paths, proxy, service
+from . import app_tree, commands, diagnosis, helper, paths, proxy, service
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["proxy", "supervise", "diagnose", "app"])
+    parser.add_argument("action", choices=["proxy", "supervise", "helper", "diagnose", "app"])
     parser.add_argument("rest", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.action == "app":
@@ -21,6 +21,8 @@ if __name__ == "__main__":
     elif args.action == "proxy":
         from aiohttp import web
         web.run_app(proxy.create_proxy(service.load_config()), host="127.0.0.1", port=8189, access_log=None)
+    elif args.action == "helper":
+        helper.serve(service.load_config())
     elif args.action == "diagnose":
         asyncio.run(diagnosis.diagnose(service.load_config()))
     else:

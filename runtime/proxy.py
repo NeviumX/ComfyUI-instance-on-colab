@@ -7,7 +7,7 @@ import re
 import time
 from urllib.parse import urlsplit, parse_qs
 
-from . import cloudflare, pairing, stop_button
+from . import cloudflare, page_tools, pairing, stop_button
 from .messages import t
 
 
@@ -41,6 +41,7 @@ def create_proxy(config, upstream="http://127.0.0.1:8188", secure_cookie=True):
     hop = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
            "te", "trailer", "transfer-encoding", "upgrade", "content-length"}
     client_key = web.AppKey("client", ClientSession)
+    tools = page_tools.create_handlers()
     # Vite names frontend files after their content, so they can be cached for good.
     hashed_asset = re.compile(r"/assets/[\w.-]+-[A-Za-z0-9_-]{8}\.(?:js|css|json|svg|ttf|woff2?)")
     compressible = ("text/", "application/javascript", "application/json", "image/svg+xml")
@@ -194,6 +195,8 @@ def create_proxy(config, upstream="http://127.0.0.1:8188", secure_cookie=True):
                                 headers={"Cache-Control": "no-store"})
         if request.path == stop_button.STOP_PATH:
             return await stop_endpoint(request)
+        if request.path in tools:
+            return await tools[request.path](request)
         # What proves the visitor's identity stops here: custom nodes get neither the cookie nor Access's token.
         headers = {k: v for k, v in request.headers.items()
                    if k.lower() not in hop | {"cookie", "authorization"} and not k.lower().startswith("cf-access-")}

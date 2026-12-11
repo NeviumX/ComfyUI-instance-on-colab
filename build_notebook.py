@@ -130,8 +130,7 @@ def build(language):
 
     markdown("intro")
     code("check", f'''
-    #@markdown {t("check.use_latest")}
-    USE_LATEST_COMFYUI = False #@param {{type:"boolean"}}
+    #@markdown {t("check.note")}
     import re, subprocess
     found = subprocess.run(["git", "ls-remote", "--tags", "--refs", "https://github.com/Comfy-Org/ComfyUI.git", "v*"],
                            capture_output=True, text=True, timeout=60)
@@ -139,21 +138,13 @@ def build(language):
                 (re.search(r"refs/tags/v(\\d+)\\.(\\d+)\\.(\\d+)$", line) for line in found.stdout.splitlines()) if tag]
     if found.returncode or not releases:
         raise RuntimeError({said("check.failed")})
-    LATEST_COMFY_REF = "v" + ".".join(map(str, max(releases)))
-    print({said("check.latest")}, LATEST_COMFY_REF)
-    # Cell 1 sets COMFY_REF from its form, so it takes the choice made here from this name.
-    COMFY_REF_OVERRIDE = LATEST_COMFY_REF if USE_LATEST_COMFYUI else ""
-    if USE_LATEST_COMFYUI:
-        COMFY_REF = LATEST_COMFY_REF
-        print({said("check.using")})
-    else:
-        print({said("check.not_using")})
+    print({said("check.latest")}, "v" + ".".join(map(str, max(releases))))
     ''')
     code("settings", f'''
     #@markdown {t("settings.drive_folder")}
     DRIVE_FOLDER_NAME = "ComfyUI-Colab" #@param {{type:"string"}}
     #@markdown {t("settings.comfy_ref")}
-    COMFY_REF = "v0.39.0" #@param {{type:"string"}}
+    COMFY_REF = "latest" #@param {{type:"string"}}
     #@markdown {t("settings.checkpoint_seconds")}
     CHECKPOINT_SECONDS = 120 #@param {{type:"integer"}}
     #@markdown {t("settings.restore")}
@@ -161,20 +152,24 @@ def build(language):
     #@markdown {t("settings.apt_packages")}
     APT_PACKAGES = "" #@param {{type:"string"}}
     #@markdown {t("settings.model_access")}
-    MODEL_ACCESS = "direct" #@param ["direct", "copy"]
+    MODEL_ACCESS = "fetch" #@param ["fetch", "copy"]
+    #@markdown {t("settings.model_source")}
+    MODEL_SOURCE = "drive" #@param ["drive", "url"]
+    #@markdown {t("settings.drive_api")}
+    USE_DRIVE_API = True #@param {{type:"boolean"}}
     #@markdown {t("settings.sage_attention")}
     USE_SAGE_ATTENTION = True #@param {{type:"boolean"}}
-    #@markdown {t("settings.fp16_accumulation")}
-    USE_FP16_ACCUMULATION = False #@param {{type:"boolean"}}
-    if globals().get("COMFY_REF_OVERRIDE"):
-        COMFY_REF = COMFY_REF_OVERRIDE
+    #@markdown {t("settings.extra_args")}
+    COMFY_EXTRA_ARGS = "" #@param {{type:"string"}}
+    #@markdown {t("settings.download_tokens")}
+    USE_DOWNLOAD_TOKENS = False #@param {{type:"boolean"}}
     print("COMFY_REF:", COMFY_REF)
     ''')
     package = PurePosixPath(PACKAGE)
     code("unpack", '''
 import importlib, shutil, subprocess, sys
 from pathlib import Path
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "aiohttp>=3.11,<4", "requests", "PyJWT[crypto]>=2.8,<3"], check=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "aiohttp>=3.11,<4", "requests", "tqdm", "PyJWT[crypto]>=2.8,<3"], check=True)
 ''' + "FILES = " + repr(runtime_files(language)) + "\n" + f'''
 package = Path({str(package)!r})
 shutil.rmtree(package, ignore_errors=True)
@@ -197,8 +192,8 @@ print({said("unpack.done")})
     display(Javascript("google.colab.output.setIframeHeight(0, true, {{maxHeight: 300}})"))
     runtime.setup(root_name=DRIVE_FOLDER_NAME, comfy_ref=COMFY_REF,
                   checkpoint_seconds=CHECKPOINT_SECONDS, apt_packages=APT_PACKAGES.split(),
-                  restore=RESTORE_SAVED_ENVIRONMENT, model_access=MODEL_ACCESS,
-                  sage_attention=USE_SAGE_ATTENTION, fp16_accumulation=USE_FP16_ACCUMULATION)
+                  restore=RESTORE_SAVED_ENVIRONMENT, model_access=MODEL_ACCESS, model_source=MODEL_SOURCE,
+                  drive_api=USE_DRIVE_API, sage_attention=USE_SAGE_ATTENTION, extra_args=COMFY_EXTRA_ARGS)
     print({said("setup.models_location")} + DRIVE_FOLDER_NAME + "/models/")
     ''')
     markdown("models")
@@ -209,24 +204,16 @@ print({said("unpack.done")})
     MODEL_FOLDER = "checkpoints" #@param ["checkpoints", "diffusion_models", "text_encoders", "vae", "loras", "controlnet", "clip_vision", "upscale_models", "embeddings"] {{allow-input: true}}
     #@markdown {t("download.filename")}
     MODEL_FILENAME = "" #@param {{type:"string"}}
-    #@markdown {t("download.sha256")}
-    MODEL_SHA256 = "" #@param {{type:"string"}}
-    #@markdown {t("download.token")}
-    USE_DOWNLOAD_TOKEN = False #@param {{type:"boolean"}}
-    #@markdown {t("download.runtime_only")}
-    RUNTIME_ONLY = False #@param {{type:"boolean"}}
+    #@markdown {t("download.where")}
+    SAVE_TO = "drive" #@param ["drive", "ledger", "runtime"]
     DOWNLOAD_NOW = False #@param {{type:"boolean"}}
     if DOWNLOAD_NOW:
         {LOAD_CONFIG}
-        token = ""
+        tokens = runtime.colab_tokens() if USE_DOWNLOAD_TOKENS else {{}}
         try:
-            if USE_DOWNLOAD_TOKEN:
-                from google.colab import userdata
-                token = userdata.get(runtime.model_token_name(MODEL_URL))
-            runtime.fetch_model(config, MODEL_URL, MODEL_FOLDER, MODEL_FILENAME, MODEL_SHA256, token,
-                                runtime_only=RUNTIME_ONLY)
+            runtime.fetch_model(config, MODEL_URL, MODEL_FOLDER, MODEL_FILENAME, SAVE_TO, tokens)
         finally:
-            token = ""
+            tokens = {{}}
     else:
         print({said("download.skipped")})
     ''')
@@ -244,7 +231,9 @@ print({said("unpack.done")})
     # cell from another, and a cell still running keeps the notebook from being taken for idle.
     code("start_colab", f'''
     {LOAD_CONFIG}
-    runtime.start(config, "colab")
+    tokens = runtime.colab_tokens() if USE_DOWNLOAD_TOKENS else {{}}
+    runtime.start(config, "colab", tokens=tokens)
+    tokens = {{}}
     runtime.keep_running()
     ''')
     code("start_tunnel", f'''
@@ -254,7 +243,9 @@ print({said("unpack.done")})
     if NEW_PAIRING_CODE:
         runtime.issue_pairing_code(config)
     else:
-        runtime.start(config, "tunnel")
+        tokens = runtime.colab_tokens() if USE_DOWNLOAD_TOKENS else {{}}
+        runtime.start(config, "tunnel", tokens=tokens)
+        tokens = {{}}
     runtime.keep_running()
     ''')
     code("start_access", f'''
@@ -265,10 +256,12 @@ print({said("unpack.done")})
     {LOAD_CONFIG}
     from google.colab import userdata
     token, audience = userdata.get("CF_TUNNEL_TOKEN"), userdata.get("CF_ACCESS_AUD")
+    tokens = runtime.colab_tokens() if USE_DOWNLOAD_TOKENS else {{}}
     try:
-        runtime.start_with_access(config, ACCESS_HOSTNAME, audience, token)
+        runtime.start_with_access(config, ACCESS_HOSTNAME, audience, token, tokens=tokens)
     finally:
         token = audience = ""
+        tokens = {{}}
     runtime.keep_running()
     ''')
     code("keep_running", f'''
@@ -282,7 +275,7 @@ print({said("unpack.done")})
         runtime.run_diagnosis()
     path = runtime.paths.PRIVATE / "checkpoint-status.json"
     print(path.read_text() if path.exists() else {said("status.no_status")})
-    for name in ("comfy.log", "supervisor.log", "proxy.log", "tunnel.log"):
+    for name in ("comfy.log", "supervisor.log", "proxy.log", "helper.log", "tunnel.log"):
         path = runtime.paths.PRIVATE / name
         if path.exists():
             print("---", name)

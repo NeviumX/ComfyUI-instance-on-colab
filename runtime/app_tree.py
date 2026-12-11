@@ -61,7 +61,14 @@ def app_tree_action(action, args, source, sink):
         if not repo_models.exists():
             repo_models.symlink_to(paths.BASE / "models", target_is_directory=True)
         model_cfg = {"base_path": str(paths.BASE / "models"), "is_default": True, **{name: name for name in paths.MODEL_FOLDERS}}
-        (paths.BASE / "models.yaml").write_text(json.dumps({"colab_drive_cache": model_cfg}))  # JSON is valid YAML.
+        listed = {"colab_drive_cache": model_cfg}
+        if args and args[0]:
+            # Drive's models through the read-only view, after the runtime's own: a copy on the runtime is used first.
+            view = Path(args[0])
+            names = set(paths.MODEL_FOLDERS) | {d.name for d in view.iterdir() if d.is_dir() and not d.name.startswith(".")
+                                                and d.name not in paths.NOT_MODEL_FOLDERS}
+            listed["colab_drive"] = {"base_path": str(view), **{name: name for name in sorted(names)}}
+        (paths.BASE / "models.yaml").write_text(json.dumps(listed))  # JSON is valid YAML.
         for name in ("user", "custom_nodes"):
             (repo / name).mkdir(exist_ok=True)
         if (repo / "user/comfyui.db").exists():
@@ -106,43 +113,36 @@ def app_tree_action(action, args, source, sink):
                        filter=environment.archive_filter)
             else:
                 raise ValueError(component)
-    elif action == "link-models":
-        view, cache = Path(args[0]), paths.BASE / "models"
-        for parent, _, files in os.walk(cache, followlinks=False):
-            for name in files:
-                link = Path(parent) / name
-                # No longer on Drive: the link into the view leads nowhere.
-                if link.is_symlink() and view in Path(os.readlink(link)).parents and not link.exists():
-                    link.unlink()
-        linked = 0
-        for file in filesystem.regular_files(view):
-            link = cache / file.relative_to(view)
-            if link.parent.is_symlink() or (link.parent.exists() and not link.parent.is_dir()):
-                continue
-            link.parent.mkdir(parents=True, exist_ok=True)
-            if link.is_symlink() and os.readlink(link) != str(file):
-                link.unlink()
-            if not os.path.lexists(link):  # A model of this runtime with the same name stays.
-                link.symlink_to(file)
-                linked += 1
-        sink.write(str(linked).encode())
+    elif action == "output-summary":
+        files = list(output_files())
+        sink.write(json.dumps({"files": len(files), "bytes": sum(file.stat().st_size for file in files)}).encode())
     elif action == "zip-output":
         import zipfile
         root = paths.BASE / "output"
-        count = 0
-        with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_STORED) as archive:
-            for parent, dirs, files in os.walk(root, followlinks=False):
-                dirs[:] = [d for d in dirs if not (Path(parent) / d).is_symlink()]
-                for name in files:
-                    file = Path(parent) / name
-                    if file.is_symlink() or not file.is_file():
-                        continue
-                    archive.write(file, file.relative_to(root))
-                    count += 1
-        if not count:
+        files = list(output_files())
+        if not files:
             raise RuntimeError(t("app.no_outputs"))
+        # Pictures and videos are compressed already. No seeking: the ZIP may go straight into a pipe.
+        with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+            for file in files:
+                try:
+                    archive.write(file, file.relative_to(root))
+                except FileNotFoundError:
+                    continue  # Deleted since it was listed.
     else:
         raise ValueError(action)
+
+
+def output_files():
+    """ComfyUI's outputs: the regular files of the output folder, links not followed, its placeholder left out."""
+    root = paths.BASE / "output"
+    for parent, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not (Path(parent) / d).is_symlink())
+        for name in sorted(files):
+            file = Path(parent) / name
+            if file.is_symlink() or not file.is_file() or name == "_output_images_will_be_put_here":
+                continue
+            yield file
 
 
 def app_action(action, *args, stdin=None, stdout=None, limit=commands.APP_OUTPUT_LIMIT, timeout=commands.APP_TIMEOUT):
